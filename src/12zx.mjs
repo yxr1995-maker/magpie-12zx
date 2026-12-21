@@ -364,7 +364,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}
         label: "主站 Cookie 或 sk- 令牌（自动识别）",
         prompts: [
           { type: "password", key: "credential",
-            message: "粘贴 www.12zx.net 登录 Cookie（含 __Secure-next-auth.session-token，自动签到+拉令牌）或 api.12zx.net 的 sk- 令牌（仅推理）",
+            message: "粘贴 www.12zx.net 登录 Cookie（只粘值也行，自动签到+拉令牌）或 api.12zx.net 的 sk- 令牌（仅推理）",
             validate: (v) => (detectCredential(v).kind === "cookie" || detectCredential(v).kind === "apikey"
               ? undefined : "识别不了：请粘贴主站 Cookie 或 sk- 令牌") },
         ],

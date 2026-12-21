@@ -15,7 +15,7 @@ magpie plugin add "$PWD"        # 本地目录
 
 只填一样，自动识别：
 
-- **主站 Cookie（推荐）**：登录 www.12zx.net 后，从浏览器开发者工具复制完整 Cookie（须含 `__Secure-next-auth.session-token`）。插件验证登录态后自动从 api.12zx.net 面板拉取已有 `sk-` 令牌用于推理，并用 Cookie 做签到/兑换。拉不到令牌时会明确提示改填 `sk-`。
+- **主站 Cookie（推荐）**：登录 www.12zx.net 后，从浏览器开发者工具复制完整 Cookie（只粘 session-token 的值也行，没带名字插件自动补 `__Secure-next-auth.session-token=`）。插件验证登录态后自动从 api.12zx.net 面板拉取已有 `sk-` 令牌用于推理，并用 Cookie 做签到/兑换。拉不到令牌时会明确提示改填 `sk-`。
 - **`sk-` 令牌**：api.12zx.net 的模型令牌，直接推理；没有 Cookie 时签到返回 ineligible 并提示补 Cookie。
 
 旧版双填（API key + Cookie）存储的凭证继续兼容。Cookie 只发给 12ZX 主站与 api 面板。主站登录有图形验证码，所以没有账号密码登录；Cookie 过期后重新登录再更新凭证。
