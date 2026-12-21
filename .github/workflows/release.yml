@@ -1,0 +1,30 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*"
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test
+      - name: Verify tag matches package version
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          test "v$VERSION" = "$GITHUB_REF_NAME"
+      - name: Build source package
+        run: |
+          mkdir -p dist
+          npm pack --pack-destination dist
+          git archive --format=tar.gz --prefix="${GITHUB_REPOSITORY#*/}-$GITHUB_REF_NAME/" -o "dist/${GITHUB_REPOSITORY#*/}-$GITHUB_REF_NAME.tar.gz" HEAD
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
