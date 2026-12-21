@@ -1,13 +1,16 @@
 // 12ZX (www.12zx.net 主站 + api.12zx.net AI 分站) provider + check-in.
 //
-// Credential model: one input, auto-detected. Paste the main-site Cookie
-// (contains __Secure-next-auth.session-token) and the plugin verifies it,
-// then pulls an existing sk- token from the api.12zx.net panel for
-// inference; or paste an sk- token directly for inference only (check-in
-// then reports ineligible until a Cookie is added). Legacy dual-field
-// stored auth (key + metadata.cookie) keeps working. The Cookie is only
-// sent to www.12zx.net / api.12zx.net panel paths. The login form has a
-// visual captcha, so there is no password login here.
+// Credential model: one input, auto-detected, three kinds:
+//   1. sk- token            -> inference directly.
+//   2. main-site Cookie     -> check-in/exchange only. Verified live:
+//      api.12zx.net has its own session; the main-site Cookie CANNOT pull
+//      inference tokens from the api panel.
+//   3. api panel token/PAT  -> pulls an existing sk- token from the
+//      api.12zx.net panel for inference.
+// Legacy dual-field stored auth (key + metadata.cookie) keeps working.
+// The Cookie is only sent to www.12zx.net; the panel token only to
+// api.12zx.net panel paths. The login form has a visual captcha, so
+// there is no password login here.
 //
 // Check-in does, in order:
 //   1. GET /api/auth/user            (also completes the "首次登录" daily task)
@@ -46,8 +49,8 @@ export const ZX = {
   ],
   apiOrigin: "https://api.12zx.net",
   // UNVERIFIED: api.12zx.net panel token-list endpoint, inferred from
-  // sub2api/new-api family panels. Tried in order with the main-site
-  // Cookie; only 404/405 falls through to the next candidate.
+  // sub2api/new-api family panels. Tried in order with the api panel
+  // token/PAT as Bearer; only 404/405 falls through to the next candidate.
   tokenPaths: [
     "/api/v1/keys",
     "/api/token",
@@ -65,21 +68,29 @@ export function authCookie(value) {
   if (!raw || raw.length > 16384 || /[\r\n]/.test(raw)) return "";
   if (/^sk-/.test(raw) || raw.startsWith("{") || raw.startsWith("[")) return "";
   const pairs = raw.split(";").map((p) => p.trim()).filter(Boolean);
-  if (!pairs.length || pairs.some((p) => !/^[^=;\s]+\s*=\s*[^;]*$/.test(p))) return "";
+  if (!pairs.length || pairs.some((p) => !/^([^=;\s]+\s*=\s*[^;]*|[^=;\s]+)$/.test(p))) return "";
   // Accept a bare session-token value pasted without its name.
   if (pairs.length === 1 && !pairs[0].includes("=")) return `__Secure-next-auth.session-token=${pairs[0]}`;
   return pairs.join("; ");
 }
 
 // Auto-detect what the user pasted into the single credential field.
+// Main-site session tokens are long JWE/JWT strings (dot-separated
+// base64url segments); anything else token-shaped is treated as an api
+// panel token/PAT and verified against the panel at login time.
 export function detectCredential(value) {
   const raw = typeof value === "string" ? value.trim() : "";
   if (!raw) return { kind: "empty" };
   if (/^sk-[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw)) return { kind: "apikey", apiKey: raw };
-  const cookie = authCookie(raw);
-  if (cookie && (cookie.includes("__Secure-next-auth.session-token=") || cookie.includes(";")))
-    return { kind: "cookie", cookie };
-  if (cookie) return { kind: "cookie", cookie }; // bare session-token value
+  if (raw.includes("__Secure-next-auth.session-token=") || raw.includes(";")) {
+    const cookie = authCookie(raw);
+    if (cookie) return { kind: "cookie", cookie };
+  }
+  if (/^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+){2,4}$/.test(raw) && raw.length >= 80) {
+    const cookie = authCookie(raw); // bare value: prefix auto-added
+    if (cookie) return { kind: "cookie", cookie };
+  }
+  if (/^[A-Za-z0-9][A-Za-z0-9._~+/=-]{11,}$/.test(raw)) return { kind: "panel", panelToken: raw };
   return { kind: "unknown" };
 }
 
@@ -95,14 +106,15 @@ function tokenListOf(payload) {
 const tokenEnabled = (t) => t.enabled !== false && t.disabled !== true
   && t.status !== 0 && t.status !== "disabled" && t.status !== "inactive";
 
-// Pull an existing inference token from the api panel using the Cookie.
-// Returns the first enabled sk- token, or "" when none could be fetched.
-export async function fetchApiToken(cookie, fetchImpl = globalThis.fetch) {
-  const clean = authCookie(cookie);
-  if (!clean) return "";
+// Pull an existing inference token from the api panel using the api
+// panel token/PAT (NOT the main-site Cookie; verified live that the api
+// site has its own session). Returns first enabled sk- token or "".
+export async function fetchApiToken(panelToken, fetchImpl = globalThis.fetch) {
+  const clean = typeof panelToken === "string" ? panelToken.trim() : "";
+  if (!clean || /^sk-/.test(clean)) return "";
   for (const path of ZX.tokenPaths) {
     const r = await requestJSON(fetchImpl, new URL(path, ZX.apiOrigin), {
-      headers: { cookie: clean, referer: `${ZX.apiOrigin}/`, "user-agent": USER_AGENT },
+      headers: { authorization: `Bearer ${clean}`, referer: `${ZX.apiOrigin}/`, "user-agent": USER_AGENT },
     });
     if (r.status === 404 || r.status === 405) continue;
     if (!r.ok) return "";
@@ -200,12 +212,12 @@ async function saveState(cookie, stateDir, state) {
   await writeFile(file, JSON.stringify(state), { mode: 0o600 }).catch(() => {});
 }
 
-export async function zxCheckin({ cookie, apiKey, fetchImpl = globalThis.fetch, stateDir, now = Date.now } = {}) {
+export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = globalThis.fetch, stateDir, now = Date.now } = {}) {
   const clean = authCookie(cookie);
   if (!clean) return { outcome: "ineligible", message: apiKey
     ? "当前只有 sk- 令牌，可正常推理；补填 www.12zx.net 登录 Cookie 后才能自动签到/兑换"
     : "请在登录凭证里填写 12ZX 主站登录 Cookie（或 sk- 模型令牌）" };
-  if (!apiKey) apiKey = await fetchApiToken(clean, fetchImpl).catch(() => "");
+  if (!apiKey && panelToken) apiKey = await fetchApiToken(panelToken, fetchImpl).catch(() => "");
   const today = dayOf(now());
   const state = await loadState(clean, stateDir);
   const main = (path, method = "GET", body) => requestJSON(fetchImpl, new URL(path, ZX.mainOrigin), {
@@ -274,7 +286,7 @@ export async function zxCheckin({ cookie, apiKey, fetchImpl = globalThis.fetch, 
     aiNote = gen.ok ? "AI 生成任务已完成" : `AI 生成任务调用失败（HTTP ${gen.status}）`;
     if (gen.ok) claimed = true;
   } else if (taskInfo?.aiPending && !apiKey) {
-    aiNote = "AI 生成任务未完成：未填 API key";
+    aiNote = "AI 生成任务未完成：没有可用的 sk- 令牌（主站 Cookie 不能抓令牌，可改填 api 站网页登录令牌）";
   }
 
   const after = await userProfile().catch(() => null) ?? current;
@@ -361,22 +373,30 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}
       provider: ZX.id,
       methods: [{
         type: "api",
-        label: "主站 Cookie 或 sk- 令牌（自动识别）",
+        label: "Cookie / 网页登录令牌 / sk- 令牌（自动识别）",
         prompts: [
           { type: "password", key: "credential",
-            message: "粘贴 www.12zx.net 登录 Cookie（只粘值也行，自动签到+拉令牌）或 api.12zx.net 的 sk- 令牌（仅推理）",
-            validate: (v) => (detectCredential(v).kind === "cookie" || detectCredential(v).kind === "apikey"
-              ? undefined : "识别不了：请粘贴主站 Cookie 或 sk- 令牌") },
+            message: "粘贴 api 站网页登录令牌（自动抓 sk- 推理）、sk- 令牌（仅推理）或主站 Cookie（只粘值也行，仅签到兑换）",
+            validate: (v) => (["cookie", "apikey", "panel"].includes(detectCredential(v).kind)
+              ? undefined : "识别不了：请粘贴 api 站网页登录令牌、sk- 令牌或主站 Cookie") },
         ],
         async authorize(inputs) {
           // Legacy dual-field inputs stay supported.
           let apiKey = String(inputs?.apiKey ?? "").trim();
           let cookie = authCookie(inputs?.cookie);
-          if (!apiKey && !cookie) {
+          let panelToken = String(inputs?.panelToken ?? "").trim();
+          if (!apiKey && !cookie && !panelToken) {
             const detected = detectCredential(inputs?.credential);
             if (detected.kind === "apikey") apiKey = detected.apiKey;
             else if (detected.kind === "cookie") cookie = detected.cookie;
-            else return { type: "failed", error: "识别不了这份凭证：请粘贴主站 Cookie 或 sk- 令牌" };
+            else if (detected.kind === "panel") panelToken = detected.panelToken;
+            else return { type: "failed", error: "识别不了这份凭证：请粘贴 api 站网页登录令牌、sk- 令牌或主站 Cookie" };
+          }
+          if (panelToken && !apiKey) {
+            apiKey = await fetchApiToken(panelToken, fetchImpl).catch(() => "");
+            if (!apiKey) return { type: "failed",
+              error: "api 站网页登录令牌无效、已过期，或面板上没有启用的 sk- 令牌。请重新登录 api.12zx.net 取新令牌，或改填 sk- 令牌" };
+            return { type: "success", key: apiKey, metadata: { panelToken, ...(cookie ? { cookie } : {}) } };
           }
           if (!cookie) return { type: "success", key: apiKey, metadata: {} };
           const me = await requestJSON(fetchImpl, `${ZX.mainOrigin}/api/auth/user`, {
@@ -385,9 +405,8 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}
           if (!me.ok) return { type: "failed", error: "主站 Cookie 无效或已过期，请重新登录 www.12zx.net 后再填" };
           const profile = profileOf(me.payload);
           const username = String(profile.username ?? profile.name ?? profile.email ?? "").trim() || undefined;
-          if (!apiKey) apiKey = await fetchApiToken(cookie, fetchImpl).catch(() => "");
           if (!apiKey) return { type: "failed",
-            error: "Cookie 有效，但没能从 api.12zx.net 自动拉到令牌（面板接口未实测）。请改填 sk- 令牌，或先在 api 站创建一个令牌再重试" };
+            error: "主站 Cookie 有效，但它只能签到兑换、抓不了推理令牌（api 站是独立登录态）。请改填 api.12zx.net 的网页登录令牌自动抓 sk-，或直接填 sk- 令牌" };
           return { type: "success", key: apiKey, accountId: username, metadata: { cookie, username } };
         },
       }],
@@ -414,7 +433,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}
       },
       async checkin(getAuth) {
         const auth = await getAuth();
-        return zxCheckin({ cookie: auth?.metadata?.cookie, apiKey: auth?.key, fetchImpl, stateDir });
+        return zxCheckin({ cookie: auth?.metadata?.cookie, apiKey: auth?.key, panelToken: auth?.metadata?.panelToken, fetchImpl, stateDir });
       },
     },
     provider: {

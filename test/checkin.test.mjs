@@ -94,12 +94,18 @@ test("12ZX checkin: expired cookie fails cleanly", async () => {
 });
 
 
-test("detectCredential identifies cookie vs sk- token", () => {
+test("detectCredential identifies sk-, cookie, panel token", () => {
   assert.deepEqual(detectCredential("sk-abc123"), { kind: "apikey", apiKey: "sk-abc123" });
   assert.equal(detectCredential(COOKIE).kind, "cookie");
   assert.equal(detectCredential(`${COOKIE}; other=1`).kind, "cookie");
+  const bareJwe = "a".repeat(30) + "." + "b".repeat(30) + "." + "c".repeat(30) + "." + "d".repeat(10);
+  const bare = detectCredential(bareJwe);
+  assert.equal(bare.kind, "cookie");
+  assert.ok(bare.cookie.startsWith("__Secure-next-auth.session-token="));
+  assert.deepEqual(detectCredential("pat_abc123def456"), { kind: "panel", panelToken: "pat_abc123def456" });
   assert.equal(detectCredential("").kind, "empty");
   assert.equal(detectCredential("{json}").kind, "unknown");
+  assert.equal(detectCredential("short").kind, "unknown");
 });
 
 test("fetchApiToken picks first enabled token, falls through 404", async () => {
@@ -112,37 +118,50 @@ test("fetchApiToken picks first enabled token, falls through 404", async () => {
     ]});
     return json({}, 404);
   };
-  assert.equal(await fetchApiToken(COOKIE, fetchImpl), "sk-enabled");
-  assert.equal(await fetchApiToken(COOKIE, async () => json({}, 404)), "");
+  assert.equal(await fetchApiToken("pat_test123456", fetchImpl), "sk-enabled");
+  assert.equal(await fetchApiToken("pat_test123456", async () => json({}, 404)), "");
+  assert.equal(await fetchApiToken("sk-direct", fetchImpl), "");
 });
 
-test("authorize: cookie only auto-pulls token; sk- only succeeds; legacy dual works", async () => {
-  const fetchImpl = async (url) => {
+test("authorize: panel token pulls sk-; sk- only succeeds; legacy dual works", async () => {
+  const fetchImpl = async (url, init = {}) => {
     const u = String(url);
     if (u.endsWith("/api/auth/user")) return json({ user: { id: "u1", username: "eran" } });
-    if (u.endsWith("/api/v1/keys")) return json({ data: { items: [{ token: "sk-pulled", enabled: true }] } });
+    if (u.endsWith("/api/v1/keys")) {
+      assert.equal(new Headers(init.headers).get("authorization"), "Bearer pat_test123456");
+      return json({ data: { items: [{ token: "sk-pulled", enabled: true }] } });
+    }
     return json({}, 404);
   };
   const plugin = create12zxPlugin({ fetchImpl });
   const authorize = plugin.auth.methods[0].authorize;
-  const byCookie = await authorize({ credential: COOKIE });
-  assert.equal(byCookie.type, "success");
-  assert.equal(byCookie.key, "sk-pulled");
-  assert.equal(byCookie.metadata.cookie, COOKIE);
+  const byPanel = await authorize({ credential: "pat_test123456" });
+  assert.equal(byPanel.type, "success");
+  assert.equal(byPanel.key, "sk-pulled");
+  assert.equal(byPanel.metadata.panelToken, "pat_test123456");
   const byKey = await authorize({ credential: "sk-direct" });
   assert.equal(byKey.type, "success");
   assert.equal(byKey.key, "sk-direct");
   const legacy = await authorize({ apiKey: "sk-legacy", cookie: COOKIE });
   assert.equal(legacy.key, "sk-legacy");
+  assert.equal(legacy.metadata.cookie, COOKIE);
 });
 
-test("authorize: cookie valid but token pull fails gives clear error", async () => {
+test("authorize: cookie only explains it cannot pull tokens", async () => {
   const fetchImpl = async (url) => String(url).endsWith("/api/auth/user")
     ? json({ user: { id: "u1" } }) : json({}, 404);
   const plugin = create12zxPlugin({ fetchImpl });
   const result = await plugin.auth.methods[0].authorize({ credential: COOKIE });
   assert.equal(result.type, "failed");
-  assert.match(result.error, /没能.*自动拉到令牌/);
+  assert.match(result.error, /抓不了推理令牌/);
+  assert.match(result.error, /网页登录令牌/);
+});
+
+test("authorize: invalid panel token gives clear error", async () => {
+  const plugin = create12zxPlugin({ fetchImpl: async () => json({ error: "unauthorized" }, 401) });
+  const result = await plugin.auth.methods[0].authorize({ credential: "pat_bad1234567" });
+  assert.equal(result.type, "failed");
+  assert.match(result.error, /网页登录令牌无效/);
 });
 
 test("checkin with sk- only is ineligible with cookie hint", async () => {
