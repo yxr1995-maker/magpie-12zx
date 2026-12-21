@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zxCheckin, classifyTasks, authCookie } from "../src/12zx.mjs";
+import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, create12zxPlugin } from "../src/12zx.mjs";
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
@@ -93,3 +93,60 @@ test("12ZX checkin: expired cookie fails cleanly", async () => {
   assert.match(result.message, /登录已失效/);
 });
 
+
+test("detectCredential identifies cookie vs sk- token", () => {
+  assert.deepEqual(detectCredential("sk-abc123"), { kind: "apikey", apiKey: "sk-abc123" });
+  assert.equal(detectCredential(COOKIE).kind, "cookie");
+  assert.equal(detectCredential(`${COOKIE}; other=1`).kind, "cookie");
+  assert.equal(detectCredential("").kind, "empty");
+  assert.equal(detectCredential("{json}").kind, "unknown");
+});
+
+test("fetchApiToken picks first enabled token, falls through 404", async () => {
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/v1/keys")) return json({}, 404);
+    if (u.endsWith("/api/token")) return json({ data: [
+      { key: "sk-disabled", status: 0 },
+      { key: "sk-enabled", status: 1 },
+    ]});
+    return json({}, 404);
+  };
+  assert.equal(await fetchApiToken(COOKIE, fetchImpl), "sk-enabled");
+  assert.equal(await fetchApiToken(COOKIE, async () => json({}, 404)), "");
+});
+
+test("authorize: cookie only auto-pulls token; sk- only succeeds; legacy dual works", async () => {
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/auth/user")) return json({ user: { id: "u1", username: "eran" } });
+    if (u.endsWith("/api/v1/keys")) return json({ data: { items: [{ token: "sk-pulled", enabled: true }] } });
+    return json({}, 404);
+  };
+  const plugin = create12zxPlugin({ fetchImpl });
+  const authorize = plugin.auth.methods[0].authorize;
+  const byCookie = await authorize({ credential: COOKIE });
+  assert.equal(byCookie.type, "success");
+  assert.equal(byCookie.key, "sk-pulled");
+  assert.equal(byCookie.metadata.cookie, COOKIE);
+  const byKey = await authorize({ credential: "sk-direct" });
+  assert.equal(byKey.type, "success");
+  assert.equal(byKey.key, "sk-direct");
+  const legacy = await authorize({ apiKey: "sk-legacy", cookie: COOKIE });
+  assert.equal(legacy.key, "sk-legacy");
+});
+
+test("authorize: cookie valid but token pull fails gives clear error", async () => {
+  const fetchImpl = async (url) => String(url).endsWith("/api/auth/user")
+    ? json({ user: { id: "u1" } }) : json({}, 404);
+  const plugin = create12zxPlugin({ fetchImpl });
+  const result = await plugin.auth.methods[0].authorize({ credential: COOKIE });
+  assert.equal(result.type, "failed");
+  assert.match(result.error, /没能.*自动拉到令牌/);
+});
+
+test("checkin with sk- only is ineligible with cookie hint", async () => {
+  const result = await zxCheckin({ apiKey: "sk-test", fetchImpl: async () => json({}, 404) });
+  assert.equal(result.outcome, "ineligible");
+  assert.match(result.message, /补填.*Cookie/);
+});

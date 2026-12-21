@@ -13,10 +13,12 @@ magpie plugin add "$PWD"        # 本地目录
 
 ## 登录凭证
 
-登录时填两样：
+只填一样，自动识别：
 
-1. **API key**：api.12zx.net 的 `sk-` 模型令牌（推理用，Responses 协议）。
-2. **主站 Cookie**：登录 www.12zx.net 后，从浏览器开发者工具复制完整 Cookie（须含 `__Secure-next-auth.session-token`）。只发给主站，用于签到/兑换。主站登录有图形验证码，所以没有账号密码登录；Cookie 过期后重新登录再更新凭证。
+- **主站 Cookie（推荐）**：登录 www.12zx.net 后，从浏览器开发者工具复制完整 Cookie（须含 `__Secure-next-auth.session-token`）。插件验证登录态后自动从 api.12zx.net 面板拉取已有 `sk-` 令牌用于推理，并用 Cookie 做签到/兑换。拉不到令牌时会明确提示改填 `sk-`。
+- **`sk-` 令牌**：api.12zx.net 的模型令牌，直接推理；没有 Cookie 时签到返回 ineligible 并提示补 Cookie。
+
+旧版双填（API key + Cookie）存储的凭证继续兼容。Cookie 只发给 12ZX 主站与 api 面板。主站登录有图形验证码，所以没有账号密码登录；Cookie 过期后重新登录再更新凭证。
 
 ## 自动签到
 
@@ -25,6 +27,7 @@ Magpie 按北京时间每日调度，配置页也可手动触发。依次做：�
 ## 未实测项
 
 - 每日任务状态接口路径为推断（`src/12zx.mjs` 的 `ZX.taskPaths`，仅 404 时换候选）；读不到只跳过 AI 生成任务，不影响签到兑换。
+- api 面板令牌列表接口路径为推断（`ZX.tokenPaths`，仅 404/405 时换候选）；拉不到令牌时登录会提示改填 `sk-`，不影响已存凭证。
 
 ## 测试
 
