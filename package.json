@@ -7,7 +7,8 @@
     "node": ">=22"
   },
   "exports": {
-    ".": "./opencode2.mjs"
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
   },
   "files": [
     "index.mjs",
@@ -19,15 +20,23 @@
   ],
   "homepage": "https://github.com/yxr1995-maker/magpie-12zx#readme",
   "keywords": [
-    "opencode",
-    "opencode-plugin",
-    "magpie",
     "12zx",
-    "checkin"
+    "checkin",
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-auth",
+    "opencode-plugin"
   ],
   "license": "MIT",
   "magpie": {
-    "maxConcurrency": 2
+    "name": "12ZX (12zx.net)",
+    "icon": "https://www.12zx.net/favicon.ico",
+    "maxConcurrency": 2,
+    "summary": {
+      "en": "12ZX plugin: credential sign-in, daily check-in, points exchange, balance renewal & daily tasks.",
+      "zh": "12ZX 插件：访问凭证登录、每日签到、算力兑换、余额续期与每日任务。"
+    }
   },
   "main": "./index.mjs",
   "name": "magpie-12zx",
