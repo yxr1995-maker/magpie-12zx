@@ -1,0 +1,31 @@
+{
+  "description": "12ZX provider for Magpie with native daily check-in (sign-in, daily tasks, points exchange)",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "opencode2.mjs",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "12zx",
+    "checkin"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "maxConcurrency": 2
+  },
+  "main": "./index.mjs",
+  "name": "magpie-12zx",
+  "scripts": {
+    "test": "node --test"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
