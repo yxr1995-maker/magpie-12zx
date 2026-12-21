@@ -23,6 +23,9 @@
 //   5. exchange all 算力 -> AI 分站代币 (/api/user/exchange, 1 算力 = 10,
 //      idempotent requestId persisted locally; an ambiguous result is
 //      confirmed on the next run with the same requestId, never re-debited)
+//   6. 公益余额续期 24 小时 (api panel, panel token Bearer; UNVERIFIED path,
+//      see renewPaths). Balance batches expire after 24h; the console's
+//      renew button extends them. Best-effort: never affects the outcome.
 // Post/reply daily tasks are NOT automated (community spam risk); the
 // check-in message reports how many remain.
 import { createHash, randomUUID } from "node:crypto";
@@ -59,6 +62,17 @@ export const ZX = {
     "/api/users/me/tokens",
     "/api/keys",
     "/api/api-keys",
+  ],
+  // UNVERIFIED: 公益余额续期 24 小时 endpoint behind the api.12zx.net
+  // console button. Tried in order (POST, panel token Bearer); only
+  // 404/405 falls through to the next candidate.
+  renewPaths: [
+    "/api/v1/balance/renew",
+    "/api/balance/renew",
+    "/api/v1/quota/renew",
+    "/api/user/balance/renew",
+    "/api/v1/user/balance/renew",
+    "/api/quota/renew",
   ],
 };
 const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
@@ -127,6 +141,27 @@ export async function fetchApiToken(panelToken, fetchImpl = globalThis.fetch) {
     return "";
   }
   return "";
+}
+
+// 公益余额续期 24 小时: extend expiring balance batches via the api panel.
+// Best-effort; returns a message fragment, never throws.
+export async function renewBalance(panelToken, fetchImpl = globalThis.fetch) {
+  const clean = typeof panelToken === "string" ? panelToken.trim() : "";
+  if (!clean || /^sk-/.test(clean))
+    return { status: "skipped", message: "余额续期已跳过：没有 api 站网页登录令牌（补填后可自动续期 24 小时）" };
+  for (const path of ZX.renewPaths) {
+    const r = await requestJSON(fetchImpl, new URL(path, ZX.apiOrigin), {
+      method: "POST", body: {},
+      headers: { authorization: `Bearer ${clean}`, referer: `${ZX.apiOrigin}/`, "user-agent": USER_AGENT },
+    });
+    if (r.status === 404 || r.status === 405) continue;
+    if (r.ok && r.payload?.success !== false)
+      return { status: "ok", message: "公益余额已续期 24 小时" };
+    const detail = typeof r.payload?.message === "string" ? r.payload.message
+      : typeof r.payload?.error === "string" ? r.payload.error : `HTTP ${r.status}`;
+    return { status: "failed", message: `余额续期失败：${detail}（不影响签到兑换）` };
+  }
+  return { status: "failed", message: "余额续期失败：续期接口未找到（路径未实测，不影响签到兑换）" };
 }
 
 function profileOf(data) {
@@ -346,12 +381,16 @@ export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = global
     } else if (choice?.message) exchangeMessage = choice.message;
   }
 
+  // Balance renewal last, best-effort; failure never changes the outcome.
+  const renew = await renewBalance(panelToken, fetchImpl).catch(() => null);
+
   const parts = [];
   parts.push(claimed && awarded !== null ? `签到成功，获得 ${awarded} 算力`
     : claimed ? "签到/任务已完成" : note || "今天已经签到过");
   if (aiNote) parts.push(aiNote);
   if (pointsAfter !== null) parts.push(`当前 ${pointsAfter} 算力`);
   if (exchangeMessage) parts.push(exchangeMessage);
+  if (renew?.message) parts.push(renew.message);
   if (taskInfo?.manualRemaining > 0) parts.push(`发帖/回复类每日任务还差 ${taskInfo.manualRemaining} 项，需手动完成`);
   return {
     outcome: claimed ? "claimed" : note || exchangeFailed ? "failed" : "done",

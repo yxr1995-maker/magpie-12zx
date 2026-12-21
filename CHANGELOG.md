@@ -5,7 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-21
+
+### Added
+
+- 签到流程末尾自动「公益余额续期 24 小时」：用 api 站网页登录令牌调续期接口延长快到期余额批次；无令牌跳过并提示，续期失败不影响签到兑换（接口路径 `ZX.renewPaths` 为推断，未实测）。
 
 ## [0.1.0] - 2026-12-21
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, create12zxPlugin } from "../src/12zx.mjs";
+import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, renewBalance, create12zxPlugin } from "../src/12zx.mjs";
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
@@ -168,4 +168,51 @@ test("checkin with sk- only is ineligible with cookie hint", async () => {
   const result = await zxCheckin({ apiKey: "sk-test", fetchImpl: async () => json({}, 404) });
   assert.equal(result.outcome, "ineligible");
   assert.match(result.message, /补填.*Cookie/);
+});
+
+test("renewBalance: success, 404 fallback, no-token skip", async () => {
+  const ok = await renewBalance("pat_test123456", async (url, init = {}) => {
+    assert.equal(init.method, "POST");
+    assert.equal(new Headers(init.headers).get("authorization"), "Bearer pat_test123456");
+    return json({ success: true });
+  });
+  assert.equal(ok.status, "ok");
+  assert.match(ok.message, /已续期 24 小时/);
+
+  const tried = [];
+  const fallback = await renewBalance("pat_test123456", async (url) => {
+    tried.push(String(url));
+    return String(url).endsWith("/api/balance/renew") ? json({ success: true }) : json({}, 404);
+  });
+  assert.equal(fallback.status, "ok");
+  assert.equal(tried.length, 2);
+
+  const skipped = await renewBalance("", async () => { throw new Error("must not fetch"); });
+  assert.equal(skipped.status, "skipped");
+  assert.match(skipped.message, /已跳过/);
+
+  const failed = await renewBalance("pat_test123456", async () => json({}, 404));
+  assert.equal(failed.status, "failed");
+});
+
+test("checkin renews balance at the end; renewal failure keeps outcome", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "gongyi-"));
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+  const base = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/auth/user"))
+      return json({ user: { id: "u1", points: 0, level: 1, checked_in_today: true, last_checkin_date: today } });
+    if (u.includes("/api/user/exchange"))
+      return json({ account: { userId: "u1", level: 1 }, orders: [],
+        offers: [{ id: "public-ai", linked: true, maxPoints: 0, rate: 10 }] });
+    return json({}, 404);
+  };
+  const renewed = await zxCheckin({ cookie: COOKIE, apiKey: "sk-test", panelToken: "pat_test123456",
+    stateDir, fetchImpl: async (url, init) => String(url).includes("/renew") ? json({ success: true }) : base(url, init) });
+  assert.equal(renewed.outcome, "done");
+  assert.match(renewed.message, /公益余额已续期 24 小时/);
+
+  const noToken = await zxCheckin({ cookie: COOKIE, apiKey: "sk-test", stateDir, fetchImpl: base });
+  assert.equal(noToken.outcome, "done");
+  assert.match(noToken.message, /余额续期已跳过/);
 });
