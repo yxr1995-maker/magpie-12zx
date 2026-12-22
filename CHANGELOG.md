@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-22
+
+### Added
+
+- 登录表单加「主站 Cookie（选填）」字段：第一框填网页登录令牌/PAT/sk-（自动识别不变），第二框选填 www.12zx.net 主站 Cookie（只粘 session-token 值自动补前缀），两份凭证合并保存，补 Cookie 不覆盖已抓的推理 key 与网页登录令牌；Cookie 会先验证，失效时明确报错（可清空选填框只登录推理）。此前单框登录后签到提示补 Cookie 却无处可填。
+
 ## [0.1.3] - 2026-12-22
 
 ### Fixed

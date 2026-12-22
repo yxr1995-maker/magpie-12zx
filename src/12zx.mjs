@@ -1,6 +1,7 @@
 // 12ZX (www.12zx.net 主站 + api.12zx.net AI 分站) provider + check-in.
 //
-// Credential model: one input, auto-detected, three kinds:
+// Credential model: main field auto-detected (three kinds) plus an
+// optional main-site Cookie field for check-in/exchange:
 //   1. sk- token            -> inference directly.
 //   2. main-site Cookie     -> check-in/exchange only. Verified live:
 //      api.12zx.net has its own session; the main-site Cookie CANNOT pull
@@ -562,25 +563,33 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}
       provider: ZX.id,
       methods: [{
         type: "api",
-        label: "Cookie / 网页登录令牌 / sk- 令牌（自动识别）",
+        label: "网页登录令牌 / sk- 令牌 + 主站 Cookie（选填）",
         prompts: [
           { type: "password", key: "credential",
             message: "粘贴 api 站网页登录令牌（自动抓 sk- 推理）、sk- 令牌（仅推理）或主站 Cookie（只粘值也行，仅签到兑换）",
             validate: (v) => (["cookie", "apikey", "panel"].includes(detectCredential(v).kind)
               ? undefined : "识别不了：请粘贴 api 站网页登录令牌、sk- 令牌或主站 Cookie") },
+          { type: "password", key: "cookie",
+            message: "主站 Cookie（选填，自动签到/兑换用；登录 www.12zx.net 后复制，只粘 session-token 值也行）",
+            validate: (v) => (!v?.trim() || authCookie(v)
+              ? undefined : "Cookie 格式不对：请粘贴完整 Cookie 或只粘 session-token 的值") },
         ],
         async authorize(inputs) {
           // Legacy dual-field inputs stay supported.
           let apiKey = String(inputs?.apiKey ?? "").trim();
+          // Optional Cookie field merges with the main field: filling
+          // it never overrides a panel token / api key from credential.
           let cookie = authCookie(inputs?.cookie);
           let panelToken = String(inputs?.panelToken ?? "").trim();
-          if (!apiKey && !cookie && !panelToken) {
-            const detected = detectCredential(inputs?.credential);
-            if (detected.kind === "apikey") apiKey = detected.apiKey;
-            else if (detected.kind === "cookie") cookie = detected.cookie;
-            else if (detected.kind === "panel") panelToken = detected.panelToken;
+          if (inputs?.credential) {
+            const detected = detectCredential(inputs.credential);
+            if (detected.kind === "apikey") apiKey ||= detected.apiKey;
+            else if (detected.kind === "cookie") cookie ||= detected.cookie;
+            else if (detected.kind === "panel") panelToken ||= detected.panelToken;
             else return { type: "failed", error: "识别不了这份凭证：请粘贴 api 站网页登录令牌、sk- 令牌或主站 Cookie" };
           }
+          if (!apiKey && !cookie && !panelToken)
+            return { type: "failed", error: "识别不了这份凭证：请粘贴 api 站网页登录令牌、sk- 令牌或主站 Cookie" };
           if (panelToken && !apiKey) {
             const pulled = await fetchApiTokenResult(panelToken, fetchImpl)
               .catch(() => ({ apiKey: "", errorKind: "unreachable" }));
@@ -590,7 +599,15 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}
               : pulled.errorKind === "invalid"
                 ? "api 站网页登录令牌无效或已过期。请重新登录 api.12zx.net，在个人设置-访问凭证里复制当前网页登录令牌再填"
                 : "连接 api.12zx.net 面板失败，请检查网络/代理后重试" };
-            return { type: "success", key: apiKey, metadata: { panelToken, ...(cookie ? { cookie } : {}) } };
+            if (!cookie) return { type: "success", key: apiKey, metadata: { panelToken } };
+            const me = await requestJSON(fetchImpl, `${ZX.mainOrigin}/api/auth/user`, {
+              headers: { cookie, referer: `${ZX.mainOrigin}/`, "user-agent": USER_AGENT },
+            });
+            if (!me.ok) return { type: "failed", error: "主站 Cookie 无效或已过期，请重新登录 www.12zx.net 后再填（或清空 Cookie 选填框只登录推理）" };
+            const profile = profileOf(me.payload);
+            const username = String(profile.username ?? profile.name ?? profile.email ?? "").trim() || undefined;
+            return { type: "success", key: apiKey, accountId: username,
+              metadata: { panelToken, cookie, ...(username ? { username } : {}) } };
           }
           if (!cookie) return { type: "success", key: apiKey, metadata: {} };
           const me = await requestJSON(fetchImpl, `${ZX.mainOrigin}/api/auth/user`, {
@@ -601,7 +618,8 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}
           const username = String(profile.username ?? profile.name ?? profile.email ?? "").trim() || undefined;
           if (!apiKey) return { type: "failed",
             error: "主站 Cookie 有效，但它只能签到兑换、抓不了推理令牌（api 站是独立登录态）。请改填 api.12zx.net 的网页登录令牌自动抓 sk-，或直接填 sk- 令牌" };
-          return { type: "success", key: apiKey, accountId: username, metadata: { cookie, username } };
+          return { type: "success", key: apiKey, accountId: username,
+            metadata: { cookie, ...(panelToken ? { panelToken } : {}), ...(username ? { username } : {}) } };
         },
       }],
       async loader(getAuth) {

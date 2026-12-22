@@ -364,3 +364,47 @@ test("checkin renews balance at the end; renewal failure keeps outcome", async (
   assert.equal(noToken.outcome, "done");
   assert.match(noToken.message, /余额续期已跳过/);
 });
+
+test("authorize: two fields - panel token + optional cookie merge", async () => {
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/auth/user")) return json({ user: { id: "u1", username: "eran" } });
+    if (u.endsWith("/api/token?p=0"))
+      return json({ success: true, data: [{ id: 1, key: "pulled", status: 1, expired_time: -1 }] });
+    return json({}, 404);
+  };
+  const plugin = create12zxPlugin({ fetchImpl });
+  const method = plugin.auth.methods[0];
+  assert.deepEqual(method.prompts.map((p) => p.key), ["credential", "cookie"]);
+  assert.equal(method.prompts[1].validate(""), undefined);
+  assert.equal(method.prompts[1].validate("barevalue"), undefined);
+  assert.match(method.prompts[1].validate("sk-nope"), /Cookie/);
+  // bare session-token value in optional field, panel token kept
+  const both = await method.authorize({ credential: "pat_test123456", cookie: "barevalue" });
+  assert.equal(both.type, "success");
+  assert.equal(both.key, "sk-pulled");
+  assert.equal(both.metadata.panelToken, "pat_test123456");
+  assert.equal(both.metadata.cookie, "__Secure-next-auth.session-token=barevalue");
+  assert.equal(both.accountId, "eran");
+  // sk- + cookie
+  const skCookie = await method.authorize({ credential: "sk-direct", cookie: COOKIE });
+  assert.equal(skCookie.key, "sk-direct");
+  assert.equal(skCookie.metadata.cookie, COOKIE);
+  // empty optional field unchanged
+  const panelOnly = await method.authorize({ credential: "pat_test123456", cookie: "" });
+  assert.equal(panelOnly.type, "success");
+  assert.equal(panelOnly.metadata.cookie, undefined);
+});
+
+test("authorize: invalid optional cookie fails with hint", async () => {
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/token?p=0"))
+      return json({ success: true, data: [{ id: 1, key: "pulled", status: 1, expired_time: -1 }] });
+    return json({ error: "unauthorized" }, 401);
+  };
+  const plugin = create12zxPlugin({ fetchImpl });
+  const result = await plugin.auth.methods[0].authorize({ credential: "pat_test123456", cookie: COOKIE });
+  assert.equal(result.type, "failed");
+  assert.match(result.error, /主站 Cookie 无效/);
+});
