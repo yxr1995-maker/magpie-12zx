@@ -51,17 +51,17 @@ export const ZX = {
     "/api/growth/tasks",
   ],
   apiOrigin: "https://api.12zx.net",
-  // UNVERIFIED: api.12zx.net panel token-list endpoint, inferred from
-  // sub2api/new-api family panels. Tried in order with the api panel
-  // token/PAT as Bearer; only 404/405 falls through to the next candidate.
+  // Verified live 2026-12-22 in the user's logged-in panel:
+  // GET /api/token?p=0 -> { success: true, data: [ { id, user_id, key,
+  // status, name, expired_time, remain_quota, unlimited_quota, ... } ] }
+  // where `key` is the BARE secret without the sk- prefix, status 1 =
+  // enabled, expired_time is a seconds timestamp (-1 = never). Other
+  // candidate paths (/api/v1/keys, /api/tokens, /api/keys, ...) 404.
+  // GET /api/user/self -> { data: { id, ... } } for the New-Api-User
+  // header some new-api panels require alongside the Bearer token.
   tokenPaths: [
-    "/api/v1/keys",
+    "/api/token?p=0",
     "/api/token",
-    "/api/tokens",
-    "/api/user/token",
-    "/api/users/me/tokens",
-    "/api/keys",
-    "/api/api-keys",
   ],
   // UNVERIFIED: 公益余额续期 24 小时 endpoint behind the api.12zx.net
   // console button. Tried in order (POST, panel token Bearer); only
@@ -117,30 +117,98 @@ function tokenListOf(payload) {
   return null;
 }
 
-const tokenEnabled = (t) => t.enabled !== false && t.disabled !== true
-  && t.status !== 0 && t.status !== "disabled" && t.status !== "inactive";
+const tokenEnabled = (t) => {
+  if (t.enabled === false || t.disabled === true) return false;
+  if (typeof t.status === "number") return t.status === 1;
+  if (typeof t.status === "string" && t.status.trim() !== "" && Number.isFinite(Number(t.status)))
+    return Number(t.status) === 1;
+  return t.status !== "disabled" && t.status !== "inactive";
+};
+
+const tokenExpired = (t, nowMs = Date.now()) => {
+  const exp = num(t.expired_time ?? t.expiredTime ?? t.expires_at);
+  if (exp === null || exp <= 0) return false; // -1 / 0 = never expires
+  const expMs = exp < 1e12 ? exp * 1000 : exp;
+  return expMs < nowMs;
+};
+
+// Panel `key` fields are bare secrets; inference expects the sk- prefix.
+const normalizeKey = (v) => {
+  if (typeof v !== "string") return "";
+  const raw = v.trim();
+  if (/^sk-[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw)) return raw;
+  if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw)) return `sk-${raw}`;
+  return "";
+};
+
+const pickToken = (list) => {
+  for (const t of list.filter(object)) {
+    if (!tokenEnabled(t) || tokenExpired(t)) continue;
+    const key = normalizeKey(t.key ?? t.token ?? t.value ?? t.apiKey);
+    if (key) return key;
+  }
+  return "";
+};
 
 // Pull an existing inference token from the api panel using the api
 // panel token/PAT (NOT the main-site Cookie; verified live that the api
-// site has its own session). Returns first enabled sk- token or "".
-export async function fetchApiToken(panelToken, fetchImpl = globalThis.fetch) {
+// site has its own session).
+// Returns { apiKey } on success, or { apiKey: "", errorKind } where
+// errorKind is "invalid" (panel rejected the credential), "no-token"
+// (credential fine but no enabled, unexpired token on the panel), or
+// "unreachable" (network / unexpected response).
+export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fetch) {
   const clean = typeof panelToken === "string" ? panelToken.trim() : "";
-  if (!clean || /^sk-/.test(clean)) return "";
-  for (const path of ZX.tokenPaths) {
-    const r = await requestJSON(fetchImpl, new URL(path, ZX.apiOrigin), {
-      headers: { authorization: `Bearer ${clean}`, referer: `${ZX.apiOrigin}/`, "user-agent": USER_AGENT },
-    });
-    if (r.status === 404 || r.status === 405) continue;
-    if (!r.ok) return "";
-    const list = tokenListOf(r.payload);
-    if (!list) continue;
-    const hit = list.filter(object).find((t) => tokenEnabled(t)
-      && typeof (t.key ?? t.token ?? t.value ?? t.apiKey) === "string"
-      && /^sk-/.test((t.key ?? t.token ?? t.value ?? t.apiKey).trim()));
-    if (hit) return (hit.key ?? hit.token ?? hit.value ?? hit.apiKey).trim();
-    return "";
+  if (!clean || /^sk-/.test(clean)) return { apiKey: "", errorKind: "invalid" };
+  const headers = (extra = {}) => ({
+    authorization: `Bearer ${clean}`, referer: `${ZX.apiOrigin}/`,
+    "user-agent": USER_AGENT, ...extra,
+  });
+  const listOnce = async (extra) => {
+    for (const path of ZX.tokenPaths) {
+      const r = await requestJSON(fetchImpl, new URL(path, ZX.apiOrigin), { headers: headers(extra) });
+      if (r.status === 404 || r.status === 405) continue;
+      return r;
+    }
+    return { status: 404, ok: false, payload: undefined };
+  };
+  const interpret = (r) => {
+    if (r.ok && r.payload?.success !== false) {
+      const list = tokenListOf(r.payload);
+      if (list) {
+        const apiKey = pickToken(list);
+        return apiKey ? { apiKey } : { apiKey: "", errorKind: "no-token" };
+      }
+      return null; // unexpected shape; caller may retry with user header
+    }
+    return null;
+  };
+
+  let r = await listOnce();
+  let result = interpret(r);
+  if (result) return result;
+
+  // Bearer alone was rejected (401/403, or new-api style 200 +
+  // success:false): resolve the user id via /api/user/self and retry
+  // with the New-Api-User header. A PAT may not need this; a web
+  // login token usually does.
+  const self = await requestJSON(fetchImpl, new URL("/api/user/self", ZX.apiOrigin), { headers: headers() });
+  const selfData = object(self.payload?.data) ? self.payload.data : self.payload;
+  const userId = self.ok && self.payload?.success !== false
+    ? String(selfData?.id ?? selfData?.user_id ?? "").trim() : "";
+  if (userId) {
+    r = await listOnce({ "new-api-user": userId });
+    result = interpret(r);
+    if (result) return result;
   }
-  return "";
+  if (r.status === 401 || r.status === 403 || self.status === 401 || self.status === 403
+    || r.payload?.success === false || self.payload?.success === false)
+    return { apiKey: "", errorKind: "invalid" };
+  return { apiKey: "", errorKind: "unreachable" };
+}
+
+export async function fetchApiToken(panelToken, fetchImpl = globalThis.fetch) {
+  return (await fetchApiTokenResult(panelToken, fetchImpl)).apiKey;
 }
 
 // 公益余额续期 24 小时: extend expiring balance batches via the api panel.
@@ -432,9 +500,14 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}
             else return { type: "failed", error: "识别不了这份凭证：请粘贴 api 站网页登录令牌、sk- 令牌或主站 Cookie" };
           }
           if (panelToken && !apiKey) {
-            apiKey = await fetchApiToken(panelToken, fetchImpl).catch(() => "");
-            if (!apiKey) return { type: "failed",
-              error: "api 站网页登录令牌无效、已过期，或面板上没有启用的 sk- 令牌。请重新登录 api.12zx.net 取新令牌，或改填 sk- 令牌" };
+            const pulled = await fetchApiTokenResult(panelToken, fetchImpl)
+              .catch(() => ({ apiKey: "", errorKind: "unreachable" }));
+            apiKey = pulled.apiKey;
+            if (!apiKey) return { type: "failed", error: pulled.errorKind === "no-token"
+              ? "网页登录令牌有效，但 api 面板上没有启用且未过期的 sk- 令牌。请到 api.12zx.net「令牌管理」新建或启用一个令牌，再重新登录"
+              : pulled.errorKind === "invalid"
+                ? "api 站网页登录令牌无效或已过期。请重新登录 api.12zx.net，在个人设置-访问凭证里复制当前网页登录令牌再填"
+                : "连接 api.12zx.net 面板失败，请检查网络/代理后重试" };
             return { type: "success", key: apiKey, metadata: { panelToken, ...(cookie ? { cookie } : {}) } };
           }
           if (!cookie) return { type: "success", key: apiKey, metadata: {} };

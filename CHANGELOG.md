@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-22
+
+### Fixed
+
+- 网页登录令牌登录失败：api 面板 `GET /api/token?p=0` 返回的 `key` 是不带 `sk-` 前缀的裸密钥，旧版按 `sk-` 前缀过滤导致全部被丢弃。现接受裸 key 并自动补 `sk-` 前缀；只选 `status===1` 且未过期（`expired_time`）的令牌。
+- Bearer 直接调令牌列表被拒时，先 `GET /api/user/self` 取用户 id，再带 `New-Api-User` 头重试（new-api 系面板惯例），PAT 与网页登录令牌都兼容。
+- 登录错误区分「令牌无效/已过期」与「面板上没有启用且未过期的 sk- 令牌」（提示去令牌管理新建或启用）。
+
 ## [0.1.1] - 2026-12-21
 
 ### Added

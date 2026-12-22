@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, renewBalance, create12zxPlugin } from "../src/12zx.mjs";
+import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, fetchApiTokenResult, renewBalance, create12zxPlugin } from "../src/12zx.mjs";
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
@@ -108,28 +108,66 @@ test("detectCredential identifies sk-, cookie, panel token", () => {
   assert.equal(detectCredential("short").kind, "unknown");
 });
 
-test("fetchApiToken picks first enabled token, falls through 404", async () => {
+test("fetchApiToken: bare key gets sk- prefix, status/expiry filtered", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
   const fetchImpl = async (url) => {
     const u = String(url);
-    if (u.endsWith("/api/v1/keys")) return json({}, 404);
-    if (u.endsWith("/api/token")) return json({ data: [
-      { key: "sk-disabled", status: 0 },
-      { key: "sk-enabled", status: 1 },
+    if (u.endsWith("/api/token?p=0")) return json({ success: true, data: [
+      { id: 1, key: "disabledkey", status: 0, expired_time: -1 },
+      { id: 2, key: "expiredkey", status: 1, expired_time: nowSec - 60 },
+      { id: 3, key: "barekey123", status: 1, expired_time: -1 },
     ]});
     return json({}, 404);
   };
-  assert.equal(await fetchApiToken("pat_test123456", fetchImpl), "sk-enabled");
-  assert.equal(await fetchApiToken("pat_test123456", async () => json({}, 404)), "");
+  assert.equal(await fetchApiToken("webtoken123456", fetchImpl), "sk-barekey123");
   assert.equal(await fetchApiToken("sk-direct", fetchImpl), "");
+
+  const prefixed = async () => json({ success: true, data: [
+    { id: 1, key: "sk-already", status: 1, expired_time: nowSec + 3600 },
+  ]});
+  assert.equal(await fetchApiToken("webtoken123456", prefixed), "sk-already");
+});
+
+test("fetchApiTokenResult distinguishes invalid vs no usable token", async () => {
+  const noToken = async (url) => String(url).endsWith("/api/token?p=0")
+    ? json({ success: true, data: [{ id: 1, key: "offkey", status: 2, expired_time: -1 }] })
+    : json({}, 404);
+  assert.deepEqual(await fetchApiTokenResult("webtoken123456", noToken),
+    { apiKey: "", errorKind: "no-token" });
+
+  const invalid = async () => json({ success: false, message: "unauthorized" }, 401);
+  assert.deepEqual(await fetchApiTokenResult("badtoken123456", invalid),
+    { apiKey: "", errorKind: "invalid" });
+});
+
+test("fetchApiToken retries with New-Api-User after /api/user/self", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    const h = new Headers(init.headers);
+    calls.push(`${u} user=${h.get("new-api-user") ?? "-"}`);
+    if (u.endsWith("/api/token?p=0")) {
+      if (h.get("new-api-user") !== "42") return json({ success: false, message: "missing user" }, 401);
+      return json({ success: true, data: [{ id: 9, user_id: 42, key: "panelkey99", status: 1, expired_time: -1 }] });
+    }
+    if (u.endsWith("/api/user/self")) {
+      assert.equal(h.get("authorization"), "Bearer webtoken123456");
+      return json({ success: true, data: { id: 42, username: "eran" } });
+    }
+    return json({}, 404);
+  };
+  assert.equal(await fetchApiToken("webtoken123456", fetchImpl), "sk-panelkey99");
+  assert.deepEqual(calls.map((c) => c.split(" ")[0].replace("https://api.12zx.net", "")),
+    ["/api/token?p=0", "/api/user/self", "/api/token?p=0"]);
 });
 
 test("authorize: panel token pulls sk-; sk- only succeeds; legacy dual works", async () => {
   const fetchImpl = async (url, init = {}) => {
     const u = String(url);
     if (u.endsWith("/api/auth/user")) return json({ user: { id: "u1", username: "eran" } });
-    if (u.endsWith("/api/v1/keys")) {
+    if (u.endsWith("/api/token?p=0")) {
       assert.equal(new Headers(init.headers).get("authorization"), "Bearer pat_test123456");
-      return json({ data: { items: [{ token: "sk-pulled", enabled: true }] } });
+      return json({ success: true, data: [{ id: 1, key: "pulled", status: 1, expired_time: -1 }] });
     }
     return json({}, 404);
   };
@@ -162,6 +200,16 @@ test("authorize: invalid panel token gives clear error", async () => {
   const result = await plugin.auth.methods[0].authorize({ credential: "pat_bad1234567" });
   assert.equal(result.type, "failed");
   assert.match(result.error, /网页登录令牌无效/);
+});
+
+test("authorize: valid panel token but no usable sk- token", async () => {
+  const fetchImpl = async (url) => String(url).endsWith("/api/token?p=0")
+    ? json({ success: true, data: [] }) : json({}, 404);
+  const plugin = create12zxPlugin({ fetchImpl });
+  const result = await plugin.auth.methods[0].authorize({ credential: "webtoken123456" });
+  assert.equal(result.type, "failed");
+  assert.match(result.error, /没有启用且未过期/);
+  assert.match(result.error, /令牌管理/);
 });
 
 test("checkin with sk- only is ineligible with cookie hint", async () => {
