@@ -35,6 +35,24 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { object, num, dayOf, requestJSON, modelRows, fetchModels } from "./util.mjs";
 
+export const QUOTA_PER_USD = 500000; // new-api convention; UNVERIFIED on 12ZX
+export const DEFAULT_OPTIONS = {
+  "自动更新余额": true,
+  "自动更新APIkey": true,
+  "自动续期余额": true,
+};
+export function pluginOptions(options = {}) {
+  const pick = (...names) => {
+    for (const name of names) if (typeof options?.[name] === "boolean") return options[name];
+    return true;
+  };
+  return {
+    autoUpdateBalance: pick("自动更新余额", "autoUpdateBalance"),
+    autoUpdateApiKey: pick("自动更新APIkey", "自动更新APIKey", "autoUpdateApiKey", "autoUpdateAPIKey"),
+    autoRenewBalance: pick("自动续期余额", "autoRenewBalance"),
+  };
+}
+
 export const ZX = {
   id: "12zx",
   name: "12ZX 公益站",
@@ -284,6 +302,63 @@ export async function fetchApiToken(panelToken, fetchImpl = globalThis.fetch) {
   return (await fetchApiTokenResult(panelToken, fetchImpl)).apiKey;
 }
 
+function expiryText(value) {
+  const n = num(value);
+  let ms = null;
+  if (n !== null && n > 0) ms = n < 1e12 ? n * 1000 : n;
+  else if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) ms = parsed;
+  }
+  if (!ms) return "";
+  return new Date(ms).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+}
+function nearestExpiry(data) {
+  if (!object(data)) return "";
+  const direct = data.quota_expires_at ?? data.quotaExpiresAt ?? data.balance_expires_at
+    ?? data.balanceExpiresAt ?? data.expires_at ?? data.expire_time ?? data.expiry_time
+    ?? data.next_expire_at ?? data.nearest_expire_at;
+  if (direct !== undefined) return expiryText(direct);
+  for (const key of ["batches", "balance_batches", "quota_batches", "items", "list"]) {
+    if (!Array.isArray(data[key])) continue;
+    const times = data[key].filter(object).map((x) => x.expires_at ?? x.expire_time ?? x.expiry_time ?? x.expired_time)
+      .map((v) => { const n=num(v); return n!==null&&n>0 ? (n<1e12?n*1000:n) : Date.parse(v); })
+      .filter(Number.isFinite).sort((a,b)=>a-b);
+    if (times.length) return expiryText(times[0]);
+  }
+  for (const key of ["data", "user", "account", "balance", "quota"])
+    if (object(data[key])) { const found = nearestExpiry(data[key]); if (found) return found; }
+  return "";
+}
+export function parsePanelQuota(payload) {
+  const data = object(payload?.data) ? payload.data : payload;
+  if (!object(data)) return null;
+  const quota = num(data.quota ?? data.remain_quota ?? data.remaining_quota ?? data.balance_quota);
+  if (quota === null) return null;
+  const usedQuota = num(data.used_quota ?? data.usedQuota);
+  return {
+    quota,
+    usedQuota,
+    balanceUsd: quota / QUOTA_PER_USD,
+    usedUsd: usedQuota === null ? null : usedQuota / QUOTA_PER_USD,
+    expiresAt: nearestExpiry(data),
+    username: String(data.username ?? data.display_name ?? data.email ?? "").trim(),
+  };
+}
+export async function fetchPanelQuota(panelToken, fetchImpl = globalThis.fetch) {
+  const clean = typeof panelToken === "string" ? panelToken.trim() : "";
+  if (!clean || /^sk-/.test(clean)) return { quota: null, error: "没有 api 站网页登录令牌，无法读取公益余额" };
+  const r = await requestJSON(fetchImpl, new URL("/api/user/self", ZX.apiOrigin), {
+    headers: { authorization: `Bearer ${clean}`, referer: `${ZX.apiOrigin}/`, "user-agent": USER_AGENT },
+  });
+  if (!r.ok || r.payload?.success === false)
+    return { quota: null, error: r.status === 401 || r.status === 403
+      ? "api 站网页登录令牌无效或已过期，无法读取公益余额，请重新登录"
+      : `读取公益余额失败（HTTP ${r.status || "网络错误"}）` };
+  const quota = parsePanelQuota(r.payload);
+  return quota ? { quota } : { quota: null, error: "api 站用户信息里没有 quota 字段，无法显示公益余额" };
+}
+
 // 公益余额续期 24 小时: extend expiring balance batches via the api panel.
 // Best-effort; returns a message fragment, never throws.
 export async function renewBalance(panelToken, fetchImpl = globalThis.fetch) {
@@ -296,8 +371,11 @@ export async function renewBalance(panelToken, fetchImpl = globalThis.fetch) {
       headers: { authorization: `Bearer ${clean}`, referer: `${ZX.apiOrigin}/`, "user-agent": USER_AGENT },
     });
     if (r.status === 404 || r.status === 405) continue;
-    if (r.ok && r.payload?.success !== false)
-      return { status: "ok", message: "公益余额已续期 24 小时" };
+    if (r.ok && r.payload?.success !== false) {
+      const expiresAt = nearestExpiry(r.payload);
+      return { status: "ok", ...(expiresAt ? { expiresAt } : {}),
+        message: `公益余额已续期 24 小时${expiresAt ? `，最近一批额度 ${expiresAt} 到期` : ""}` };
+    }
     const detail = typeof r.payload?.message === "string" ? r.payload.message
       : typeof r.payload?.error === "string" ? r.payload.error : `HTTP ${r.status}`;
     if (/人机|验证码|captcha|turnstile|hcaptcha/i.test(detail))
@@ -390,7 +468,8 @@ async function saveState(cookie, stateDir, state) {
   await writeFile(file, JSON.stringify(state), { mode: 0o600 }).catch(() => {});
 }
 
-export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = globalThis.fetch, stateDir, now = Date.now } = {}) {
+export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = globalThis.fetch, stateDir, now = Date.now, options, onApiKey } = {}) {
+  const opts = pluginOptions(options);
   const clean = authCookie(cookie);
   if (!clean) return { outcome: "ineligible", message: apiKey
     ? "当前只有 sk- 令牌，可正常推理；补填 www.12zx.net 登录 Cookie 后才能自动签到/兑换"
@@ -398,9 +477,12 @@ export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = global
   // Stored sk- tokens expire after 24h; with a panel token, refresh
   // (renew expired / auto-create) even when a stored key exists.
   let tokenNote = "";
-  if (panelToken) {
+  if (panelToken && opts.autoUpdateApiKey) {
     const pulled = await fetchApiTokenResult(panelToken, fetchImpl).catch(() => null);
-    if (pulled?.apiKey) { apiKey = pulled.apiKey; tokenNote = pulled.note ?? ""; }
+    if (pulled?.apiKey) {
+      if (pulled.apiKey !== apiKey) await onApiKey?.(pulled.apiKey).catch(() => {});
+      apiKey = pulled.apiKey; tokenNote = pulled.note ?? "";
+    }
     else if (pulled?.detail) tokenNote = pulled.detail;
   }
   const today = dayOf(now());
@@ -532,7 +614,9 @@ export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = global
   }
 
   // Balance renewal last, best-effort; failure never changes the outcome.
-  const renew = await renewBalance(panelToken, fetchImpl).catch(() => null);
+  const renew = opts.autoRenewBalance
+    ? await renewBalance(panelToken, fetchImpl).catch(() => null)
+    : { status: "skipped", message: "自动续期余额已关闭，未续期（可在插件选项开启「自动续期余额」）" };
 
   const parts = [];
   parts.push(claimed && awarded !== null ? `签到成功，获得 ${awarded} 算力`
@@ -550,7 +634,24 @@ export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = global
   };
 }
 
-export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}) {
+export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, options, client } = {}) {
+  const opts = pluginOptions(options);
+  const saveApiKey = async (auth, apiKey) => {
+    if (!auth || !apiKey || auth.key === apiKey) return false;
+    const body = { ...auth, type: "api", key: apiKey, metadata: { ...(auth.metadata ?? {}) } };
+    if (client?.auth?.set) await client.auth.set({ path: { id: ZX.id }, body });
+    auth.key = apiKey;
+    return true;
+  };
+  const refreshApiKey = async (auth) => {
+    const panelToken = auth?.metadata?.panelToken;
+    if (!opts.autoUpdateApiKey || !panelToken) return { apiKey: auth?.key ?? "", changed: false };
+    const pulled = await fetchApiTokenResult(panelToken, fetchImpl).catch(() => null);
+    if (!pulled?.apiKey) return { apiKey: auth?.key ?? "", changed: false, detail: pulled?.detail ?? "" };
+    const changed = pulled.apiKey !== auth.key;
+    if (changed) await saveApiKey(auth, pulled.apiKey).catch(() => {});
+    return { apiKey: pulled.apiKey, changed, note: pulled.note ?? "" };
+  };
   return {
     config: async (cfg) => {
       cfg.provider ??= {};
@@ -624,35 +725,76 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}
       }],
       async loader(getAuth) {
         const auth = await getAuth();
-        if (!auth?.key) return {};
-        return { baseURL: ZX.apiBase, apiKey: auth.key };
+        if (!auth?.key && !auth?.metadata?.panelToken) return {};
+        const refreshed = await refreshApiKey(auth);
+        const apiKey = refreshed.apiKey || auth.key;
+        return apiKey ? { baseURL: ZX.apiBase, apiKey } : {};
       },
       async usage(getAuth) {
         const auth = await getAuth();
         const cookie = authCookie(auth?.metadata?.cookie);
-        if (!cookie) return { error: "当前只有 sk- 令牌；补填主站 Cookie 后可看算力并自动签到", windows: [] };
-        const r = await requestJSON(fetchImpl, `${ZX.mainOrigin}/api/auth/user`, {
-          headers: { cookie, referer: `${ZX.mainOrigin}/`, "user-agent": USER_AGENT },
-        });
-        if (!r.ok) return { error: "12ZX 登录已失效，请更新 Cookie", signIn: "expired", windows: [] };
-        const profile = profileOf(r.payload);
-        const points = num(profile.points);
-        const level = num(profile.level);
-        return {
-          plan: level !== null ? `Lv.${level}` : "12ZX",
-          windows: points !== null ? [{ name: "算力", balance: points, aside: false }] : [],
-        };
+        const panelToken = auth?.metadata?.panelToken;
+        const refreshed = await refreshApiKey(auth);
+        if (!opts.autoUpdateBalance)
+          return { error: "自动更新余额已关闭，未刷新额度（可在插件选项开启「自动更新余额」）", windows: [] };
+        const windows = [];
+        const errors = [];
+        let plan = "12ZX", user = "";
+        if (panelToken) {
+          const panel = await fetchPanelQuota(panelToken, fetchImpl);
+          if (panel.quota) {
+            const usd = panel.quota.balanceUsd;
+            user = panel.quota.username;
+            windows.push({
+              name: "公益余额", balance: usd, unit: "USD", aside: false,
+              balanceText: `$${usd.toFixed(2)}`,
+              ...(panel.quota.usedUsd !== null ? { display: `已用 $${panel.quota.usedUsd.toFixed(2)}${panel.quota.expiresAt ? `；最近一批 ${panel.quota.expiresAt} 到期` : ""}` }
+                : panel.quota.expiresAt ? { display: `最近一批 ${panel.quota.expiresAt} 到期` } : {}),
+            });
+          } else errors.push(panel.error);
+        }
+        if (cookie) {
+          const r = await requestJSON(fetchImpl, `${ZX.mainOrigin}/api/auth/user`, {
+            headers: { cookie, referer: `${ZX.mainOrigin}/`, "user-agent": USER_AGENT },
+          });
+          if (!r.ok) errors.push("12ZX 主站登录已失效，请更新 Cookie");
+          else {
+            const profile = profileOf(r.payload);
+            const points = num(profile.points);
+            const level = num(profile.level);
+            if (level !== null) plan = `Lv.${level}`;
+            user ||= String(profile.username ?? profile.name ?? profile.email ?? "").trim();
+            if (points !== null) windows.push({ name: "算力", balance: points, aside: true });
+            else if (!windows.length) errors.push("主站用户信息里没有算力字段，无法显示额度");
+          }
+        }
+        if (!panelToken && !cookie)
+          errors.push("当前只有 sk- 令牌；补填 api 站网页登录令牌可看公益余额，补填主站 Cookie 可看算力并自动签到");
+        if (!windows.length)
+          return { error: errors.filter(Boolean).join("；") || "额度读取失败，请稍后重试", windows: [],
+            ...(errors.some((e) => /无效|已过期|登录已失效/.test(e)) ? { signIn: "expired" } : {}) };
+        return { plan, ...(user ? { user } : {}),
+          balance: windows.find((w) => w.name === "公益余额")?.balanceText,
+          windows, ...(refreshed.changed ? { signIn: "renewed" } : {}) };
       },
       async checkin(getAuth) {
         const auth = await getAuth();
-        return zxCheckin({ cookie: auth?.metadata?.cookie, apiKey: auth?.key, panelToken: auth?.metadata?.panelToken, fetchImpl, stateDir });
+        return zxCheckin({ cookie: auth?.metadata?.cookie, apiKey: auth?.key, panelToken: auth?.metadata?.panelToken, fetchImpl, stateDir, options, onApiKey: (key) => saveApiKey(auth, key) });
       },
     },
     provider: {
       id: ZX.id,
       async models(provider, { auth } = {}) {
         if (!auth?.key) return provider.models;
-        const { ok, list, status } = await fetchModels(fetchImpl, ZX.apiBase, auth.key);
+        let result = await fetchModels(fetchImpl, ZX.apiBase, auth.key);
+        if ((result.status === 401 || result.status === 403) && opts.autoUpdateApiKey && auth.metadata?.panelToken) {
+          const refreshed = await refreshApiKey(auth);
+          if (refreshed.apiKey && refreshed.apiKey !== auth.key)
+            result = await fetchModels(fetchImpl, ZX.apiBase, refreshed.apiKey);
+          else if (refreshed.changed)
+            result = await fetchModels(fetchImpl, ZX.apiBase, refreshed.apiKey);
+        }
+        const { ok, list, status } = result;
         if (status === 401 || status === 403)
           throw Object.assign(new Error("12ZX 拒绝了这份 API key，请重新登录"), { signIn: "expired" });
         if (!ok || !list?.length) return provider.models;

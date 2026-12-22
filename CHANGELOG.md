@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-22
+
+### Added
+
+- 额度显示：`auth.usage` 有网页登录令牌时实时调 `/api/user/self`，解析 `quota`/`used_quota` 按 `500000 quota = $1`（new-api 惯例常量，12ZX 未实测换算）显示公益余额与已用；有主站 Cookie 时同时显示算力；只有 Cookie 时走主站用户信息；都失败时返回明确原因，不再「暂无额度数据」。
+- 三个插件选项（默认开，中文名）：「自动更新余额」控制额度实时刷新；「自动更新APIkey」在签到/额度/模型列表遇 key 过期或 401 时自动续期/新建并保存替换 key；「自动续期余额」控制签到末尾公益余额续期 24 小时，签到结果明确报告成功/失败/需人机验证手动续，并显示接口返回的最近一批额度到期时间。余额续期接口仍为推断、可能需人机验证，失败时去 api.12zx.net 令牌管理手动点续期。
+
 ## [0.1.4] - 2026-12-22
 
 ### Added

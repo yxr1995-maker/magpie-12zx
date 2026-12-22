@@ -408,3 +408,86 @@ test("authorize: invalid optional cookie fails with hint", async () => {
   assert.equal(result.type, "failed");
   assert.match(result.error, /主站 Cookie 无效/);
 });
+
+test("usage: panel quota converts to USD and shows points", async () => {
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/token?p=0")) return json({ success: true, data: [{ id: 1, key: "current", status: 1, expired_time: -1 }] });
+    if (u.endsWith("/api/user/self")) return json({ success: true, data: { id: 42, username: "eran", quota: 560351647, used_quota: 500000, quota_expires_at: 1766534400 } });
+    if (u.endsWith("/api/auth/user")) return json({ user: { id: "u1", username: "eran", points: 46, level: 2 } });
+    return json({}, 404);
+  };
+  const plugin = create12zxPlugin({ fetchImpl });
+  const auth = { key: "sk-current", metadata: { panelToken: "webtoken123456", cookie: COOKIE } };
+  const usage = await plugin.auth.usage(async () => auth);
+  assert.equal(usage.balance, "$1120.70");
+  assert.equal(usage.windows[0].name, "公益余额");
+  assert.ok(Math.abs(usage.windows[0].balance - 1120.703294) < 1e-9);
+  assert.match(usage.windows[0].display, /已用 \$1\.00/);
+  assert.match(usage.windows[0].display, /最近一批 .*到期/);
+  assert.deepEqual(usage.windows[1], { name: "算力", balance: 46, aside: true });
+});
+
+test("usage: cookie-only fallback and explicit failures", async () => {
+  const cookiePlugin = create12zxPlugin({ fetchImpl: async () => json({ user: { points: 12, level: 1 } }) });
+  const cookieUsage = await cookiePlugin.auth.usage(async () => ({ key: "sk-x", metadata: { cookie: COOKIE } }));
+  assert.deepEqual(cookieUsage.windows, [{ name: "算力", balance: 12, aside: true }]);
+
+  const failPlugin = create12zxPlugin({ fetchImpl: async () => json({ success: false, message: "bad" }, 401) });
+  const failed = await failPlugin.auth.usage(async () => ({ key: "sk-x", metadata: { panelToken: "webtoken123456" } }));
+  assert.match(failed.error, /网页登录令牌无效/);
+  assert.equal(failed.signIn, "expired");
+});
+
+test("options: auto balance/key/renew switches off do not refresh", async () => {
+  let calls = 0;
+  const plugin = create12zxPlugin({
+    fetchImpl: async () => { calls++; return json({}, 404); },
+    options: { "自动更新余额": false, "自动更新APIkey": false, "自动续期余额": false },
+  });
+  const usage = await plugin.auth.usage(async () => ({ key: "sk-x", metadata: { panelToken: "webtoken123456", cookie: COOKIE } }));
+  assert.match(usage.error, /自动更新余额已关闭/);
+  assert.equal(calls, 0);
+
+  const stateDir = await mkdtemp(join(tmpdir(), "gongyi-"));
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+  const seen = [];
+  const result = await zxCheckin({
+    cookie: COOKIE, apiKey: "sk-x", panelToken: "webtoken123456", stateDir,
+    options: { "自动更新APIkey": false, "自动续期余额": false },
+    fetchImpl: async (url) => {
+      const u = String(url); seen.push(u);
+      if (u.endsWith("/api/auth/user")) return json({ user: { id: "u1", points: 0, checked_in_today: true, last_checkin_date: today } });
+      if (u.includes("/api/user/exchange")) return json({ account: { userId: "u1", level: 1 }, orders: [], offers: [{ id: "public-ai", linked: true, maxPoints: 0, rate: 10 }] });
+      return json({}, 404);
+    },
+  });
+  assert.match(result.message, /自动续期余额已关闭/);
+  assert.ok(!seen.some((u) => u.includes("api.12zx.net")));
+});
+
+test("usage: expired key auto-refreshes and saves replacement", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const saved = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/api/token?p=0")) return json({ success: true, data: [{ id: 2, key: "fresh", status: 1, expired_time: nowSec + 3600 }] });
+    if (u.endsWith("/api/user/self")) return json({ success: true, data: { quota: 500000, used_quota: 0 } });
+    return json({}, 404);
+  };
+  const plugin = create12zxPlugin({ fetchImpl, client: { auth: { set: async (x) => saved.push(x) } } });
+  const auth = { type: "api", key: "sk-old", metadata: { panelToken: "webtoken123456", cookie: COOKIE } };
+  const usage = await plugin.auth.usage(async () => auth);
+  assert.equal(auth.key, "sk-fresh");
+  assert.equal(saved[0].body.key, "sk-fresh");
+  assert.equal(saved[0].body.metadata.panelToken, "webtoken123456");
+  assert.equal(usage.signIn, "renewed");
+});
+
+test("renewBalance reports nearest expiry when returned", async () => {
+  const result = await renewBalance("webtoken123456", async () =>
+    json({ success: true, data: { batches: [{ expires_at: 1766534400 }] } }));
+  assert.equal(result.status, "ok");
+  assert.match(result.message, /最近一批额度 .*到期/);
+  assert.ok(result.expiresAt);
+});
