@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, fetchApiTokenResult, renewBalance, create12zxPlugin, parsePublicQuotaSummary, fetchPanelQuota, balanceExpiryText, apiKeyExpiryText } from "../src/12zx.mjs";
+import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, fetchApiTokenResult, renewBalance, create12zxPlugin, parsePublicQuotaSummary, fetchPanelQuota, balanceExpiryText, apiKeyExpiryText, createExpiryScheduler, shouldRenewBeforeExpiry } from "../src/12zx.mjs";
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
@@ -565,4 +565,56 @@ test("checkin message names balance and api key expiry", async () => {
   const r = await zxCheckin({ cookie: COOKIE, apiKey:"sk-current", panelToken:"webtoken123456", stateDir, fetchImpl });
   assert.match(r.message, /公益余额 \$1170\.70，.*小时后到期（.*）/);
   assert.match(r.message, /API key 剩余 .*小时后到期（.*）/);
+});
+
+test("expiry scheduler: idempotent start, dispose clears, threshold logic", async () => {
+  const now = Date.parse("2026-12-22T19:00:00+08:00");
+  assert.equal(shouldRenewBeforeExpiry(now + 30*60_000, now), true);
+  assert.equal(shouldRenewBeforeExpiry(now + 2*3600_000, now), false);
+  assert.equal(shouldRenewBeforeExpiry(null, now), false);
+  assert.equal(shouldRenewBeforeExpiry(-1, now), false);
+  let cb, cleared = 0, ticks = 0;
+  const sched = createExpiryScheduler({
+    check: async () => { ticks++; return { ok: true, message: "checked" }; },
+    intervalMs: 600_000,
+    setIntervalImpl: (fn, ms) => { assert.equal(ms, 600_000); cb = fn; return { unref() {} }; },
+    clearIntervalImpl: () => { cleared++; },
+    log: { info() {}, warn() {} },
+  });
+  assert.equal(sched.start(), true);
+  assert.equal(sched.start(), false); // 防重复
+  cb(); await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ticks, 1);
+  sched.dispose();
+  assert.equal(cleared, 1);
+  assert.equal(sched.running, false);
+});
+
+test("expiry watcher: key <1h auto-creates, balance <1h renew attempt logs Turnstile", async () => {
+  const now = Date.parse("2026-12-22T19:00:00+08:00");
+  const exp = Math.floor(now/1000) + 30*60;
+  let created = false; const logs = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/api/token") && init.method === "POST") { created = true; return json({ success: true }); }
+    if (u.includes("/renew") && init.method === "POST")
+      return json({ success: false, message: "turnstile verification failed" }, 400);
+    if (u.endsWith("/api/token?p=0")) return json({ success: true, data: [
+      { id: 1, key: created ? "newkey" : "oldkey", status: 1, expired_time: created ? exp + 86400 : exp }] });
+    if (u.endsWith("/public-quota/summary"))
+      return json({ success: true, data: { balance: 100, nearest_expire_at: exp } });
+    return json({}, 404);
+  };
+  const plugin = create12zxPlugin({ fetchImpl, now: () => now,
+    log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
+    scheduler: { setIntervalImpl: () => ({ unref() {} }), clearIntervalImpl: () => {} } });
+  const auth = { type: "api", key: "sk-oldkey", metadata: { panelToken: "webtoken123456" } };
+  await plugin.auth.loader(async () => auth); // starts watcher
+  const result = await plugin._expiryScheduler.tick();
+  assert.equal(created, true);
+  assert.equal(auth.key, "sk-newkey");
+  assert.match(result.message, /公益余额 \$100\.00，0\.5 小时后到期/);
+  assert.match(result.message, /Turnstile 人机验证.*手动点「公益余额续期 24 小时」/);
+  assert.ok(logs.some((m) => /Turnstile/.test(m)));
+  plugin.dispose();
 });

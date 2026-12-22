@@ -187,7 +187,7 @@ const pickToken = (list) => pickTokenEntry(list)?.apiKey ?? "";
 // errorKind is "invalid" (panel rejected the credential), "no-token"
 // (credential fine but no usable token and auto-create failed; the
 // server message is in `detail`), or "unreachable".
-export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fetch) {
+export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fetch, { refreshBeforeMs = 0, nowMs = Date.now() } = {}) {
   const clean = typeof panelToken === "string" ? panelToken.trim() : "";
   if (!clean || /^sk-/.test(clean)) return { apiKey: "", errorKind: "invalid" };
   const headers = (extra = {}) => ({
@@ -217,7 +217,8 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
     const list = tokenListOf(r.payload);
     if (!list) return { result: null, response: r };
     const entry = pickTokenEntry(list);
-    if (entry) return { result: entry, response: r };
+    const nearExpiry = entry && entry.keyExpiresAtMs > 0 && entry.keyExpiresAtMs - nowMs < refreshBeforeMs;
+    if (entry && !nearExpiry) return { result: entry, response: r };
     const relist = async () => {
       const again = await listOnce(extra);
       const list2 = again.ok && again.payload?.success !== false ? tokenListOf(again.payload) : null;
@@ -227,7 +228,7 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
     // real POST /api/token/{id}/renew path.
     let renewDetail = "";
     const expired = list.filter(object)
-      .filter((t) => t.id !== undefined && t.id !== null && tokenExpired(t)
+      .filter((t) => t.id !== undefined && t.id !== null && (tokenExpired(t) || (nearExpiry && normalizeKey(t.key ?? t.token ?? t.value ?? t.apiKey) === entry.apiKey))
         && normalizeKey(t.key ?? t.token ?? t.value ?? t.apiKey))
       .sort((a, b) => (num(b.expired_time) ?? 0) - (num(a.expired_time) ?? 0))
       .slice(0, 3);
@@ -259,7 +260,8 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
       body: { name: "magpie-12zx", unlimited_quota: true },
     });
     if (!created.ok || created.payload?.success === false)
-      return { result: { apiKey: "", errorKind: "no-token",
+      return { result: entry ? { ...entry, note: [renewNote, "提前更新失败，继续使用当前 key"].filter(Boolean).join("；") }
+        : { apiKey: "", errorKind: "no-token",
         detail: [renewNote, `自动新建失败：${detailOf(created)}`].filter(Boolean).join("；") }, response: r };
     const fresh = await relist();
     return {
@@ -732,7 +734,40 @@ export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = global
   };
 }
 
-export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, options, client } = {}) {
+export const EXPIRY_THRESHOLD_MS = 3600_000; // renew when <1h left
+export const EXPIRY_CHECK_INTERVAL_MS = 10 * 60_000;
+export const shouldRenewBeforeExpiry = (expiresAtMs, nowMs = Date.now(), thresholdMs = EXPIRY_THRESHOLD_MS) =>
+  typeof expiresAtMs === "number" && expiresAtMs > 0 && expiresAtMs - nowMs < thresholdMs;
+
+// Background expiry watcher: checks every intervalMs,防重复 (single
+// timer per instance; start() is idempotent), dispose() clears it.
+export function createExpiryScheduler({ check, intervalMs = EXPIRY_CHECK_INTERVAL_MS,
+  setIntervalImpl = setInterval, clearIntervalImpl = clearInterval, log = console } = {}) {
+  let timer = null, running = false, lastResult = null;
+  const tick = async () => {
+    if (running) return lastResult;
+    running = true;
+    try { lastResult = await check(); }
+    catch (e) { lastResult = { ok: false, message: String(e?.message ?? e) }; log?.warn?.(`[magpie-12zx] 到期检查失败：${lastResult.message}`); }
+    finally { running = false; }
+    if (lastResult?.message) log?.info?.(`[magpie-12zx] ${lastResult.message}`);
+    return lastResult;
+  };
+  return {
+    start() {
+      if (timer) return false;
+      timer = setIntervalImpl(() => { void tick(); }, intervalMs);
+      timer?.unref?.();
+      return true;
+    },
+    dispose() { if (timer) clearIntervalImpl(timer); timer = null; },
+    tick,
+    get running() { return timer !== null; },
+    get lastResult() { return lastResult; },
+  };
+}
+
+export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, options, client, scheduler: schedulerOpts, now = Date.now, log = console } = {}) {
   const opts = pluginOptions(options);
   const saveApiKey = async (auth, apiKey) => {
     if (!auth || !apiKey || auth.key === apiKey) return false;
@@ -750,7 +785,48 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
     if (changed) await saveApiKey(auth, pulled.apiKey).catch(() => {});
     return { apiKey: pulled.apiKey, changed, note: pulled.note ?? "", keyExpiresAtMs: pulled.keyExpiresAtMs ?? null };
   };
+  // Expiry watcher: started once auth is seen (loader/usage/checkin),
+  // checks balance + key every 10 min, renews when <1h remains.
+  // Global registry prevents duplicate timers across plugin reloads.
+  let authGetter = null;
+  const expiryCheck = async () => {
+    const auth = authGetter ? await authGetter().catch(() => null) : null;
+    const panelToken = auth?.metadata?.panelToken;
+    if (!panelToken) return { ok: true, message: "" };
+    const notes = [];
+    if (opts.autoUpdateApiKey) {
+      const pulled = await fetchApiTokenResult(panelToken, fetchImpl,
+        { refreshBeforeMs: EXPIRY_THRESHOLD_MS, nowMs: now() }).catch(() => null);
+      if (pulled?.apiKey) {
+        if (pulled.apiKey !== auth.key) { await saveApiKey(auth, pulled.apiKey).catch(() => {}); notes.push("API key 已提前更新"); }
+        if (pulled.note) notes.push(pulled.note);
+        notes.push(apiKeyExpiryText(pulled.keyExpiresAtMs ?? null, now()));
+      } else if (pulled?.detail) notes.push(`API key 提前更新失败：${pulled.detail}`);
+    }
+    if (opts.autoUpdateBalance && opts.autoRenewBalance) {
+      const panel = await fetchPanelQuota(panelToken, fetchImpl).catch(() => null);
+      if (panel?.quota) {
+        notes.push(balanceExpiryText(panel.quota.balanceUsd, panel.quota.expiresAtMs ?? null, now()));
+        if (shouldRenewBeforeExpiry(panel.quota.expiresAtMs, now())) {
+          const renew = await renewBalance(panelToken, fetchImpl).catch(() => null);
+          if (renew?.message) notes.push(renew.message);
+        }
+      }
+    }
+    return { ok: true, message: notes.filter(Boolean).join("；") };
+  };
+  const scheduler = createExpiryScheduler({ check: expiryCheck, log, ...(schedulerOpts ?? {}) });
+  const ensureScheduler = (getAuth) => {
+    if (typeof getAuth === "function") authGetter = getAuth;
+    if (!opts.autoUpdateApiKey && !opts.autoRenewBalance) return;
+    const registry = (globalThis[Symbol.for("magpie-12zx.expiry-scheduler")] ??= { current: null });
+    if (registry.current && registry.current !== scheduler) registry.current.dispose();
+    registry.current = scheduler;
+    scheduler.start();
+  };
   return {
+    dispose() { scheduler.dispose(); },
+    _expiryScheduler: scheduler,
     config: async (cfg) => {
       cfg.provider ??= {};
       cfg.provider[ZX.id] ??= {
@@ -822,6 +898,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
         },
       }],
       async loader(getAuth) {
+        ensureScheduler(getAuth);
         const auth = await getAuth();
         if (!auth?.key && !auth?.metadata?.panelToken) return {};
         const refreshed = await refreshApiKey(auth);
@@ -829,6 +906,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
         return apiKey ? { baseURL: ZX.apiBase, apiKey } : {};
       },
       async usage(getAuth) {
+        ensureScheduler(getAuth);
         const auth = await getAuth();
         const cookie = authCookie(auth?.metadata?.cookie);
         const panelToken = auth?.metadata?.panelToken;
@@ -878,6 +956,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
           windows, ...(refreshed.changed ? { signIn: "renewed" } : {}) };
       },
       async checkin(getAuth) {
+        ensureScheduler(getAuth);
         const auth = await getAuth();
         return zxCheckin({ cookie: auth?.metadata?.cookie, apiKey: auth?.key, panelToken: auth?.metadata?.panelToken, fetchImpl, stateDir, options, onApiKey: (key) => saveApiKey(auth, key) });
       },
