@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, fetchApiTokenResult, renewBalance, create12zxPlugin, parsePublicQuotaSummary, fetchPanelQuota, balanceExpiryText, balanceText, apiKeyExpiryText, createExpiryScheduler, shouldRenewBeforeExpiry } from "../src/12zx.mjs";
+import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, fetchApiTokenResult, renewBalance, create12zxPlugin, parsePublicQuotaSummary, fetchPanelQuota, balanceExpiryText, balanceText, normalizeSwitch, pluginOptions, apiKeyExpiryText, createExpiryScheduler, shouldRenewBeforeExpiry } from "../src/12zx.mjs";
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
@@ -691,4 +691,34 @@ test("usage balanceText includes balance expiry, display retained", async () => 
   assert.equal(usage.balance, win.balanceText);
   assert.match(win.display, /公益余额 \$1163\.50，21\.6 小时后到期.*24 小时内到期 \$1163\.50/);
   plugin.dispose();
+});
+
+test("switch values: only explicit off counts as off", async () => {
+  for (const v of [undefined, null, "true", true, 1, "on", "开启", {}, { value: true }, "junk"])
+    assert.notEqual(normalizeSwitch(v), false, String(v));
+  for (const v of [false, 0, "false", "off", "0", "关闭", { value: false }])
+    assert.equal(normalizeSwitch(v), false, String(v));
+  assert.equal(pluginOptions({}).autoUpdateBalance, true);
+  assert.equal(pluginOptions({ "自动更新余额": "false" }).autoUpdateBalance, false);
+  assert.equal(pluginOptions({ "自动更新APIkey": undefined }).autoUpdateApiKey, true);
+  // Host returns undefined/'true' while UI shows on: usage must not say closed.
+  for (const v of [undefined, "true", true, { value: true }]) {
+    const plugin = create12zxPlugin({ magpieOption: () => v,
+      fetchImpl: async () => { throw new Error("no net"); } });
+    const usage = await plugin.auth.usage(async () => ({ key: "sk-x", metadata: {} }));
+    assert.doesNotMatch(usage.error ?? "", /自动更新余额已关闭/);
+  }
+  for (const v of [false, "false", "off", 0]) {
+    const plugin = create12zxPlugin({ magpieOption: (id, key) => key === "auto_update_balance" ? v : undefined,
+      fetchImpl: async () => { throw new Error("no net"); } });
+    const usage = await plugin.auth.usage(async () => ({ key: "sk-x", metadata: {} }));
+    assert.match(usage.error, /自动更新余额已关闭/);
+  }
+  // Value arrives after plugin creation (host loads saved switches late).
+  let late;
+  const plugin = create12zxPlugin({ magpieOption: () => late,
+    fetchImpl: async () => { throw new Error("no net"); } });
+  late = "true";
+  const usage = await plugin.auth.usage(async () => ({ key: "sk-x", metadata: {} }));
+  assert.doesNotMatch(usage.error ?? "", /自动更新余额已关闭/);
 });

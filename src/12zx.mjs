@@ -43,9 +43,27 @@ export const DEFAULT_OPTIONS = {
   "自动更新APIkey": true,
   "自动续期余额": true,
 };
+// Only an explicit off counts as off. Hosts have returned switch values
+// as strings, numbers, wrapped objects, or undefined before the saved
+// value loads; anything unrecognized falls back to the default (on).
+export function normalizeSwitch(value) {
+  if (value && typeof value === "object")
+    return normalizeSwitch(value.value ?? value.enabled ?? value.checked ?? value.on);
+  if (value === false || value === 0) return false;
+  if (value === true || value === 1) return true;
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    if (["false", "off", "0", "no", "关闭"].includes(v)) return false;
+    if (["true", "on", "1", "yes", "开启"].includes(v)) return true;
+  }
+  return undefined;
+}
 export function pluginOptions(options = {}) {
   const pick = (...names) => {
-    for (const name of names) if (typeof options?.[name] === "boolean") return options[name];
+    for (const name of names) {
+      const v = normalizeSwitch(options?.[name]);
+      if (v !== undefined) return v;
+    }
     return true;
   };
   return {
@@ -808,15 +826,25 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
   // Magpie provider switches (auth.options) are read live via
   // input.magpie.option(providerId, key); fall back to plugin options.
   const switchValue = (key) => {
-    try { const v = magpieOption?.(ZX.id, key); return typeof v === "boolean" ? v : undefined; }
+    try { return normalizeSwitch(magpieOption?.(ZX.id, key)); }
     catch { return undefined; }
   };
-  const opts = pluginOptions({
-    ...(options ?? {}),
-    ...(switchValue("auto_update_balance") !== undefined ? { "自动更新余额": switchValue("auto_update_balance") } : {}),
-    ...(switchValue("auto_update_api_key") !== undefined ? { "自动更新APIkey": switchValue("auto_update_api_key") } : {}),
-    ...(switchValue("auto_renew_balance") !== undefined ? { "自动续期余额": switchValue("auto_renew_balance") } : {}),
-  });
+  // Re-read live on every use: at plugin creation the host may not have
+  // loaded the saved switch values yet, and the user can toggle later.
+  const opts = {};
+  const refreshOpts = () => {
+    const balance = switchValue("auto_update_balance");
+    const apiKey = switchValue("auto_update_api_key");
+    const renew = switchValue("auto_renew_balance");
+    Object.assign(opts, pluginOptions({
+      ...(options ?? {}),
+      ...(balance !== undefined ? { "自动更新余额": balance } : {}),
+      ...(apiKey !== undefined ? { "自动更新APIkey": apiKey } : {}),
+      ...(renew !== undefined ? { "自动续期余额": renew } : {}),
+    }));
+    return opts;
+  };
+  refreshOpts();
   const saveApiKey = async (auth, apiKey) => {
     if (!auth || !apiKey || auth.key === apiKey) return false;
     const body = { ...auth, type: "api", key: apiKey, metadata: { ...(auth.metadata ?? {}) } };
@@ -825,6 +853,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
     return true;
   };
   const refreshApiKey = async (auth) => {
+    refreshOpts();
     const panelToken = auth?.metadata?.panelToken;
     if (!opts.autoUpdateApiKey || !panelToken) return { apiKey: auth?.key ?? "", changed: false };
     const pulled = await fetchApiTokenResult(panelToken, fetchImpl).catch(() => null);
@@ -838,6 +867,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
   // Global registry prevents duplicate timers across plugin reloads.
   let authGetter = null;
   const expiryCheck = async () => {
+    refreshOpts();
     const auth = authGetter ? await authGetter().catch(() => null) : null;
     const panelToken = auth?.metadata?.panelToken;
     if (!panelToken) return { ok: true, message: "" };
@@ -955,6 +985,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
         return apiKey ? { baseURL: ZX.apiBase, apiKey } : {};
       },
       async usage(getAuth) {
+        refreshOpts();
         ensureScheduler(getAuth);
         const auth = await getAuth();
         const cookie = authCookie(auth?.metadata?.cookie);
@@ -1005,6 +1036,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
           windows, ...(refreshed.changed ? { signIn: "renewed" } : {}) };
       },
       async checkin(getAuth) {
+        refreshOpts();
         ensureScheduler(getAuth);
         const auth = await getAuth();
         return zxCheckin({ cookie: auth?.metadata?.cookie, apiKey: auth?.key, panelToken: auth?.metadata?.panelToken, fetchImpl, stateDir, options: { "自动更新余额": opts.autoUpdateBalance, "自动更新APIkey": opts.autoUpdateApiKey, "自动续期余额": opts.autoRenewBalance }, onApiKey: (key) => saveApiKey(auth, key) });

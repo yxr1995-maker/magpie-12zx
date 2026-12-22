@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.10
+
+- Fix switches reading as off while the UI shows on: only explicit
+  false/0/'false'/'off' counts as off; undefined/null/unknown host
+  values fall back to default-on, string/number/wrapped values are
+  normalized, and switch values are re-read live on each use instead
+  of only at plugin creation.
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
