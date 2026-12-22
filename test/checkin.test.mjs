@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, fetchApiTokenResult, renewBalance, create12zxPlugin } from "../src/12zx.mjs";
+import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, fetchApiTokenResult, renewBalance, create12zxPlugin, parsePublicQuotaSummary, fetchPanelQuota } from "../src/12zx.mjs";
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
@@ -158,7 +158,7 @@ test("fetchApiToken auto-creates a token when all panel tokens expired", async (
     return json({}, 404);
   };
   assert.equal(await fetchApiToken("webtoken123456", fetchImpl), "sk-freshkey42");
-  assert.deepEqual(calls, ["GET /api/token?p=0", "POST /api/token/1/renew", "POST /api/token/renew", "POST /api/token/1/extend", "POST /api/token/extend", "POST /api/token", "GET /api/token?p=0"]);
+  assert.deepEqual(calls, ["GET /api/token?p=0", "POST /api/token/1/renew", "POST /api/token", "GET /api/token?p=0"]);
 });
 
 test("fetchApiToken renews expired token before creating", async () => {
@@ -313,34 +313,34 @@ test("checkin with sk- only is ineligible with cookie hint", async () => {
   assert.match(result.message, /补填.*Cookie/);
 });
 
-test("renewBalance: success, 404 fallback, no-token skip", async () => {
+test("renewBalance: real path, no Turnstile header, failure reports manual renew", async () => {
+  const seen = [];
   const ok = await renewBalance("pat_test123456", async (url, init = {}) => {
+    seen.push(String(url));
     assert.equal(init.method, "POST");
-    assert.equal(new Headers(init.headers).get("authorization"), "Bearer pat_test123456");
+    assert.deepEqual(JSON.parse(init.body), {});
+    const h = new Headers(init.headers);
+    assert.equal(h.get("authorization"), "Bearer pat_test123456");
+    assert.equal(h.get("x-turnstile-token"), null);
     return json({ success: true });
   });
   assert.equal(ok.status, "ok");
   assert.match(ok.message, /已续期 24 小时/);
-
-  const tried = [];
-  const fallback = await renewBalance("pat_test123456", async (url) => {
-    tried.push(String(url));
-    return String(url).endsWith("/api/balance/renew") ? json({ success: true }) : json({}, 404);
-  });
-  assert.equal(fallback.status, "ok");
-  assert.equal(tried.length, 2);
+  assert.deepEqual(seen, ["https://api.12zx.net/api/user/self/public-quota/renew"]);
 
   const skipped = await renewBalance("", async () => { throw new Error("must not fetch"); });
   assert.equal(skipped.status, "skipped");
   assert.match(skipped.message, /已跳过/);
 
-  const failed = await renewBalance("pat_test123456", async () => json({}, 404));
-  assert.equal(failed.status, "failed");
-
   const captcha = await renewBalance("pat_test123456",
-    async () => json({ success: false, message: "需要人机验证" }));
+    async () => json({ success: false, message: "turnstile verification failed" }, 400));
   assert.equal(captcha.status, "failed");
-  assert.match(captcha.message, /需人机验证.*手动续期/);
+  assert.match(captcha.message, /Turnstile 人机验证/);
+  assert.match(captcha.message, /手动点「公益余额续期 24 小时」/);
+
+  const rejected = await renewBalance("pat_test123456", async () => json({}, 403));
+  assert.equal(rejected.status, "failed");
+  assert.match(rejected.message, /需 Turnstile 人机验证.*手动/);
 });
 
 test("checkin renews balance at the end; renewal failure keeps outcome", async () => {
@@ -490,4 +490,49 @@ test("renewBalance reports nearest expiry when returned", async () => {
   assert.equal(result.status, "ok");
   assert.match(result.message, /最近一批额度 .*到期/);
   assert.ok(result.expiresAt);
+});
+
+test("parsePublicQuotaSummary: tolerant balance/quota/expiry fields", () => {
+  const usd = parsePublicQuotaSummary({ success: true, data: {
+    available_balance: 1170.7, used_balance: 149.3,
+    nearest_expire_at: 1766534400, batches: [{ balance: 5, expires_at: 1766534400 }],
+  }});
+  assert.equal(usd.balanceUsd, 1170.7);
+  assert.equal(usd.usedUsd, 149.3);
+  assert.match(usd.expiresAt, /2025|2026/);
+  assert.equal(usd.source, "summary");
+
+  const quotaUnits = parsePublicQuotaSummary({ data: { summary: { remaining_quota: 560351647, used_quota: 500000, expires_in: 3600 } } });
+  assert.ok(Math.abs(quotaUnits.balanceUsd - 1120.703294) < 1e-9);
+  assert.equal(quotaUnits.usedUsd, 1);
+  assert.ok(quotaUnits.expiresAt);
+
+  assert.equal(parsePublicQuotaSummary({ data: { foo: 1 } }), null);
+  assert.equal(parsePublicQuotaSummary(null), null);
+});
+
+test("fetchPanelQuota prefers summary, falls back to /api/user/self", async () => {
+  const calls = [];
+  const summaryFirst = await fetchPanelQuota("webtoken123456", async (url) => {
+    calls.push(String(url).replace("https://api.12zx.net", ""));
+    if (String(url).endsWith("/api/user/self/public-quota/summary"))
+      return json({ success: true, data: { balance: 42.5, nearest_expire_at: 1766534400 } });
+    throw new Error("must not call /self when summary works");
+  });
+  assert.equal(summaryFirst.quota.balanceUsd, 42.5);
+  assert.deepEqual(calls, ["/api/user/self/public-quota/summary"]);
+
+  const fallback = await fetchPanelQuota("webtoken123456", async (url) => {
+    const u = String(url);
+    if (u.endsWith("/public-quota/summary")) return json({}, 404);
+    if (u.endsWith("/api/user/self")) return json({ success: true, data: { quota: 500000, used_quota: 0 } });
+    return json({}, 404);
+  });
+  assert.equal(fallback.quota.balanceUsd, 1);
+
+  const unparseable = await fetchPanelQuota("webtoken123456", async (url) =>
+    String(url).endsWith("/public-quota/summary")
+      ? json({ success: true, data: { hello: "world" } })
+      : json({ success: true, data: { quota: 1000000 } }));
+  assert.equal(unparseable.quota.balanceUsd, 2);
 });

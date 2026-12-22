@@ -24,9 +24,11 @@
 //   5. exchange all 算力 -> AI 分站代币 (/api/user/exchange, 1 算力 = 10,
 //      idempotent requestId persisted locally; an ambiguous result is
 //      confirmed on the next run with the same requestId, never re-debited)
-//   6. 公益余额续期 24 小时 (api panel, panel token Bearer; UNVERIFIED path,
-//      see renewPaths). Balance batches expire after 24h; the console's
-//      renew button extends them. Best-effort: never affects the outcome.
+//   6. 公益余额续期 24 小时 (api panel, panel token Bearer; real path
+//      POST /api/user/self/public-quota/renew from the frontend bundle,
+//      normally gated by a Turnstile token header the plugin cannot
+//      provide). Balance batches expire after 24h. Best-effort: never
+//      affects the outcome.
 // Post/reply daily tasks are NOT automated (community spam risk); the
 // check-in message reports how many remain.
 import { createHash, randomUUID } from "node:crypto";
@@ -82,21 +84,13 @@ export const ZX = {
     "/api/token?p=0",
     "/api/token",
   ],
-  // UNVERIFIED: 公益余额续期 24 小时 endpoint behind the api.12zx.net
-  // console button. Tried in order (POST, panel token Bearer); only
-  // 404/405 falls through to the next candidate.
-  renewPaths: [
-    "/api/user/balance/renew",
-    "/api/balance/renew",
-    "/api/v1/balance/renew",
-    "/api/user/quota/renew",
-    "/api/quota/renew",
-    "/api/v1/quota/renew",
-    "/api/user/wallet/renew",
-    "/api/wallet/renew",
-    "/api/user/balance/extend",
-    "/api/balance/extend",
-  ],
+  // Verified from the api.12zx.net frontend bundle 2026-12-22:
+  // balance renewal POST /api/user/self/public-quota/renew (body {},
+  // X-Turnstile-Token header), balance summary
+  // GET /api/user/self/public-quota/summary, token renewal
+  // POST /api/token/{tokenId}/renew (also X-Turnstile-Token).
+  renewPath: "/api/user/self/public-quota/renew",
+  summaryPath: "/api/user/self/public-quota/summary",
 };
 const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
@@ -178,7 +172,8 @@ const pickToken = (list) => {
 // site has its own session). Panel sk- tokens expire after a fixed
 // 24h on this 公益站 (max 3 enabled; the console's 续期 24 小时
 // button may require a captcha). When none is enabled+unexpired we
-// first try renewing an expired token (UNVERIFIED candidate paths),
+// first try renewing an expired token (real path
+// POST /api/token/{id}/renew, Turnstile-gated in the console),
 // then create a fresh one (POST /api/token, UNVERIFIED;
 // expired_time omitted so the server applies its fixed 24h).
 // Returns { apiKey } on success, or { apiKey: "", errorKind } where
@@ -221,36 +216,30 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
       const list2 = again.ok && again.payload?.success !== false ? tokenListOf(again.payload) : null;
       return list2 ? pickToken(list2) : "";
     };
-    // 1) Renew an expired token (newest first, at most 3). Candidate
-    // paths are UNVERIFIED; only 404/405 falls through.
+    // 1) Renew an expired token (newest first, at most 3) via the
+    // real POST /api/token/{id}/renew path.
     let renewDetail = "";
     const expired = list.filter(object)
       .filter((t) => t.id !== undefined && t.id !== null && tokenExpired(t)
         && normalizeKey(t.key ?? t.token ?? t.value ?? t.apiKey))
       .sort((a, b) => (num(b.expired_time) ?? 0) - (num(a.expired_time) ?? 0))
       .slice(0, 3);
-    renewLoop: for (const t of expired) {
+    for (const t of expired) {
       const id = encodeURIComponent(String(t.id));
-      for (const [path, body] of [
-        [`/api/token/${id}/renew`, {}],
-        ["/api/token/renew", { id: t.id }],
-        [`/api/token/${id}/extend`, {}],
-        ["/api/token/extend", { id: t.id }],
-      ]) {
-        const ren = await requestJSON(fetchImpl, new URL(path, ZX.apiOrigin), {
-          method: "POST", headers: headers(extra), body,
-        });
-        if (ren.status === 404 || ren.status === 405) continue;
-        if (ren.ok && ren.payload?.success !== false) {
-          const renewed = await relist();
-          if (renewed)
-            return { result: { apiKey: renewed, note: "已续期已有令牌 24 小时" }, response: r };
-          renewDetail = "续期接口返回成功，但列表里仍无可用令牌";
-          break renewLoop;
-        }
-        renewDetail = detailOf(ren);
-        break renewLoop; // captcha / rejection: other paths won't help
+      // Real console path; normally requires an X-Turnstile-Token
+      // header. Try without it; on rejection fall through to create.
+      const ren = await requestJSON(fetchImpl, new URL(`/api/token/${id}/renew`, ZX.apiOrigin), {
+        method: "POST", headers: headers(extra), body: {},
+      });
+      if (ren.ok && ren.payload?.success !== false) {
+        const renewed = await relist();
+        if (renewed)
+          return { result: { apiKey: renewed, note: "已续期已有令牌 24 小时" }, response: r };
+        renewDetail = "续期接口返回成功，但列表里仍无可用令牌";
+        break;
       }
+      renewDetail = detailOf(ren);
+      if (ren.status !== 404 && ren.status !== 405) break; // captcha / rejection
     }
     const renewNote = renewDetail
       ? needsCaptcha(renewDetail)
@@ -313,23 +302,49 @@ function expiryText(value) {
   if (!ms) return "";
   return new Date(ms).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
 }
-function nearestExpiry(data) {
-  if (!object(data)) return "";
-  const direct = data.quota_expires_at ?? data.quotaExpiresAt ?? data.balance_expires_at
-    ?? data.balanceExpiresAt ?? data.expires_at ?? data.expire_time ?? data.expiry_time
-    ?? data.next_expire_at ?? data.nearest_expire_at;
-  if (direct !== undefined) return expiryText(direct);
-  for (const key of ["batches", "balance_batches", "quota_batches", "items", "list"]) {
-    if (!Array.isArray(data[key])) continue;
-    const times = data[key].filter(object).map((x) => x.expires_at ?? x.expire_time ?? x.expiry_time ?? x.expired_time)
-      .map((v) => { const n=num(v); return n!==null&&n>0 ? (n<1e12?n*1000:n) : Date.parse(v); })
-      .filter(Number.isFinite).sort((a,b)=>a-b);
-    if (times.length) return expiryText(times[0]);
+
+// Recursively collect {key, value} pairs (lowercased keys) from a
+// payload of unknown shape, for tolerant summary parsing.
+function collectFields(value, out = [], depth = 0) {
+  if (depth > 6 || value === null || typeof value !== "object") return out;
+  if (Array.isArray(value)) {
+    for (const item of value) collectFields(item, out, depth + 1);
+    return out;
   }
-  for (const key of ["data", "user", "account", "balance", "quota"])
-    if (object(data[key])) { const found = nearestExpiry(data[key]); if (found) return found; }
-  return "";
+  for (const [key, v] of Object.entries(value)) {
+    out.push({ key: key.toLowerCase(), value: v });
+    collectFields(v, out, depth + 1);
+  }
+  return out;
 }
+
+const EXPIRY_KEY = /(expire|expiry|expired_time|nearest|next_.*(expire|expiry))/;
+const COUNTDOWN_KEY = /(expires_in|expire_in|expiry_in|ttl|remaining_seconds|countdown)/;
+function nearestExpiryMs(payload, nowMs = Date.now()) {
+  const times = [];
+  for (const { key, value } of collectFields(payload)) {
+    if (COUNTDOWN_KEY.test(key)) {
+      const n = num(value);
+      if (n !== null && n > 0) times.push(nowMs + n * 1000);
+      continue;
+    }
+    if (!EXPIRY_KEY.test(key)) continue;
+    const n = num(value);
+    if (n !== null && n > 0) times.push(n < 1e12 ? n * 1000 : n);
+    else if (typeof value === "string" && value.trim()) {
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed)) times.push(parsed);
+    }
+  }
+  if (!times.length) return null;
+  const future = times.filter((t) => t >= nowMs - 60_000).sort((a, b) => a - b);
+  return future[0] ?? Math.min(...times);
+}
+function nearestExpiry(payload) {
+  const ms = nearestExpiryMs(payload);
+  return ms ? expiryText(ms) : "";
+}
+
 export function parsePanelQuota(payload) {
   const data = object(payload?.data) ? payload.data : payload;
   if (!object(data)) return null;
@@ -341,48 +356,98 @@ export function parsePanelQuota(payload) {
     usedQuota,
     balanceUsd: quota / QUOTA_PER_USD,
     usedUsd: usedQuota === null ? null : usedQuota / QUOTA_PER_USD,
-    expiresAt: nearestExpiry(data),
+    expiresAt: nearestExpiry(payload),
     username: String(data.username ?? data.display_name ?? data.email ?? "").trim(),
   };
 }
+
+// Tolerant parse of GET /api/user/self/public-quota/summary (field
+// names unverified): recursively find balance/quota and expiry
+// fields. Keys mentioning quota are quota units (QUOTA_PER_USD per
+// $1); keys mentioning balance/usd are dollars, unless the value is
+// a huge integer that can only be quota units.
+export function parsePublicQuotaSummary(payload) {
+  if (!object(payload) && !Array.isArray(payload)) return null;
+  const fields = collectFields(payload)
+    .map(({ key, value }) => ({ key, value, n: num(value) }))
+    .filter(({ n }) => n !== null && n >= 0);
+  const toUsd = ({ key, n }) =>
+    /quota/.test(key) || (Number.isInteger(n) && n >= 10_000_000) ? n / QUOTA_PER_USD : n;
+  const pickField = (patterns, exclude = /used|consum|spent|expir|total_?used/) => {
+    for (const pattern of patterns) {
+      const hit = fields.find(({ key }) => pattern.test(key) && !exclude.test(key));
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const balanceField = pickField([
+    /(available|remaining|remain|current|public)[\w]*balance/,
+    /^balance(_usd|_dollars?)?$/,
+    /balance/,
+    /(available|remaining|remain|public)[\w]*quota/,
+    /^quota$/,
+    /quota/,
+  ]);
+  if (!balanceField) return null;
+  const balanceUsd = toUsd(balanceField);
+  const usedField = fields.find(({ key }) => /(used|consum|spent)/.test(key) && /(quota|balance|usd)/.test(key));
+  const usedUsd = usedField ? toUsd(usedField) : null;
+  const usernameField = collectFields(payload)
+    .find(({ key, value }) => /^(username|display_name|email)$/.test(key) && typeof value === "string" && value.trim());
+  return {
+    quota: balanceUsd * QUOTA_PER_USD,
+    usedQuota: usedUsd === null ? null : usedUsd * QUOTA_PER_USD,
+    balanceUsd,
+    usedUsd,
+    expiresAt: nearestExpiry(payload),
+    username: usernameField ? usernameField.value.trim() : "",
+    source: "summary",
+  };
+}
+
 export async function fetchPanelQuota(panelToken, fetchImpl = globalThis.fetch) {
   const clean = typeof panelToken === "string" ? panelToken.trim() : "";
   if (!clean || /^sk-/.test(clean)) return { quota: null, error: "没有 api 站网页登录令牌，无法读取公益余额" };
-  const r = await requestJSON(fetchImpl, new URL("/api/user/self", ZX.apiOrigin), {
-    headers: { authorization: `Bearer ${clean}`, referer: `${ZX.apiOrigin}/`, "user-agent": USER_AGENT },
-  });
+  const headers = { authorization: `Bearer ${clean}`, referer: `${ZX.apiOrigin}/`, "user-agent": USER_AGENT };
+  // Prefer the real balance summary endpoint; fall back to /self.
+  const summary = await requestJSON(fetchImpl, new URL(ZX.summaryPath, ZX.apiOrigin), { headers });
+  if (summary.ok && summary.payload?.success !== false) {
+    const quota = parsePublicQuotaSummary(summary.payload);
+    if (quota) return { quota };
+  }
+  const r = await requestJSON(fetchImpl, new URL("/api/user/self", ZX.apiOrigin), { headers });
   if (!r.ok || r.payload?.success === false)
-    return { quota: null, error: r.status === 401 || r.status === 403
+    return { quota: null, error: r.status === 401 || r.status === 403 || summary.status === 401 || summary.status === 403
       ? "api 站网页登录令牌无效或已过期，无法读取公益余额，请重新登录"
-      : `读取公益余额失败（HTTP ${r.status || "网络错误"}）` };
+      : `读取公益余额失败（HTTP ${r.status || summary.status || "网络错误"}）` };
   const quota = parsePanelQuota(r.payload);
-  return quota ? { quota } : { quota: null, error: "api 站用户信息里没有 quota 字段，无法显示公益余额" };
+  return quota ? { quota } : { quota: null, error: "api 站余额汇总与用户信息里都没有可识别的余额字段，无法显示公益余额" };
 }
 
-// 公益余额续期 24 小时: extend expiring balance batches via the api panel.
+// 公益余额续期 24 小时 via the real console endpoint
+// POST /api/user/self/public-quota/renew. The console sends an
+// X-Turnstile-Token header (human verification) the plugin cannot
+// provide; try without it and report clearly when rejected.
 // Best-effort; returns a message fragment, never throws.
 export async function renewBalance(panelToken, fetchImpl = globalThis.fetch) {
   const clean = typeof panelToken === "string" ? panelToken.trim() : "";
   if (!clean || /^sk-/.test(clean))
     return { status: "skipped", message: "余额续期已跳过：没有 api 站网页登录令牌（补填后可自动续期 24 小时）" };
-  for (const path of ZX.renewPaths) {
-    const r = await requestJSON(fetchImpl, new URL(path, ZX.apiOrigin), {
-      method: "POST", body: {},
-      headers: { authorization: `Bearer ${clean}`, referer: `${ZX.apiOrigin}/`, "user-agent": USER_AGENT },
-    });
-    if (r.status === 404 || r.status === 405) continue;
-    if (r.ok && r.payload?.success !== false) {
-      const expiresAt = nearestExpiry(r.payload);
-      return { status: "ok", ...(expiresAt ? { expiresAt } : {}),
-        message: `公益余额已续期 24 小时${expiresAt ? `，最近一批额度 ${expiresAt} 到期` : ""}` };
-    }
-    const detail = typeof r.payload?.message === "string" ? r.payload.message
-      : typeof r.payload?.error === "string" ? r.payload.error : `HTTP ${r.status}`;
-    if (/人机|验证码|captcha|turnstile|hcaptcha/i.test(detail))
-      return { status: "failed", message: "公益余额续期需人机验证，请到 api.12zx.net 手动续期 24 小时（不影响签到兑换）" };
-    return { status: "failed", message: `余额续期失败：${detail}（不影响签到兑换）` };
+  const r = await requestJSON(fetchImpl, new URL(ZX.renewPath, ZX.apiOrigin), {
+    method: "POST", body: {},
+    headers: { authorization: `Bearer ${clean}`, referer: `${ZX.apiOrigin}/`, "user-agent": USER_AGENT },
+  });
+  if (r.ok && r.payload?.success !== false) {
+    const expiresAt = nearestExpiry(r.payload);
+    return { status: "ok", ...(expiresAt ? { expiresAt } : {}),
+      message: `公益余额已续期 24 小时${expiresAt ? `，最近一批额度 ${expiresAt} 到期` : ""}` };
   }
-  return { status: "failed", message: "余额续期失败：续期接口未找到（路径未实测，不影响签到兑换）" };
+  const detail = typeof r.payload?.message === "string" && r.payload.message.trim() ? r.payload.message.trim()
+    : typeof r.payload?.error === "string" && r.payload.error.trim() ? r.payload.error.trim()
+    : typeof r.payload?.error?.message === "string" ? r.payload.error.message
+    : `HTTP ${r.status || "网络错误"}`;
+  return { status: "failed",
+    message: `公益余额续期失败：续期需 Turnstile 人机验证，插件无验证调用被拒（${detail}），请到 api.12zx.net 手动点「公益余额续期 24 小时」（不影响签到兑换）` };
 }
 
 function profileOf(data) {

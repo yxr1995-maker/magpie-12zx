@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-22
+
+### Changed
+
+- 续期接口改真实路径（扒 api.12zx.net 前端 bundle 实测）：余额续期 `POST /api/user/self/public-quota/renew`（body `{}`），令牌续期 `POST /api/token/{tokenId}/renew`，不再试推断候选路径。两者控制台都带 `X-Turnstile-Token` 人机验证头，插件尝试无验证调用，被拒时明确报告需 Turnstile 人机验证、请到 api.12zx.net 手动点续期（不影响签到兑换，令牌续期失败仍自动新建）。
+- 额度显示优先调真实余额汇总 `GET /api/user/self/public-quota/summary`，字段名未知做宽容解析（递归找 balance/quota/expire 相关数值，quota 字段按 `500000 = $1` 换算、balance 字段按美元），解析不到回退 `/api/user/self`。
+
 ## [0.1.5] - 2026-12-22
 
 ### Added
