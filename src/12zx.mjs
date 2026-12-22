@@ -158,14 +158,21 @@ const normalizeKey = (v) => {
   return "";
 };
 
-const pickToken = (list) => {
+const tokenExpiryMs = (t) => {
+  const exp = num(t?.expired_time ?? t?.expiredTime ?? t?.expires_at);
+  if (exp === null) return null; // unknown
+  if (exp <= 0) return -1; // -1 / 0 = never expires
+  return exp < 1e12 ? exp * 1000 : exp;
+};
+const pickTokenEntry = (list) => {
   for (const t of list.filter(object)) {
     if (!tokenEnabled(t) || tokenExpired(t)) continue;
     const key = normalizeKey(t.key ?? t.token ?? t.value ?? t.apiKey);
-    if (key) return key;
+    if (key) return { apiKey: key, keyExpiresAtMs: tokenExpiryMs(t) };
   }
-  return "";
+  return null;
 };
+const pickToken = (list) => pickTokenEntry(list)?.apiKey ?? "";
 
 // Pull an inference token from the api panel using the api panel
 // token/PAT (NOT the main-site Cookie; verified live that the api
@@ -209,12 +216,12 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
     if (!r.ok || r.payload?.success === false) return { result: null, response: r };
     const list = tokenListOf(r.payload);
     if (!list) return { result: null, response: r };
-    const apiKey = pickToken(list);
-    if (apiKey) return { result: { apiKey }, response: r };
+    const entry = pickTokenEntry(list);
+    if (entry) return { result: entry, response: r };
     const relist = async () => {
       const again = await listOnce(extra);
       const list2 = again.ok && again.payload?.success !== false ? tokenListOf(again.payload) : null;
-      return list2 ? pickToken(list2) : "";
+      return list2 ? pickTokenEntry(list2) : null;
     };
     // 1) Renew an expired token (newest first, at most 3) via the
     // real POST /api/token/{id}/renew path.
@@ -234,7 +241,7 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
       if (ren.ok && ren.payload?.success !== false) {
         const renewed = await relist();
         if (renewed)
-          return { result: { apiKey: renewed, note: "已续期已有令牌 24 小时" }, response: r };
+          return { result: { ...renewed, note: "已续期已有令牌 24 小时" }, response: r };
         renewDetail = "续期接口返回成功，但列表里仍无可用令牌";
         break;
       }
@@ -257,7 +264,7 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
     const fresh = await relist();
     return {
       result: fresh
-        ? { apiKey: fresh, note: [renewNote, "已自动新建令牌（24 小时有效）"].filter(Boolean).join("；") }
+        ? { ...fresh, note: [renewNote, "已自动新建令牌（24 小时有效）"].filter(Boolean).join("；") }
         : { apiKey: "", errorKind: "no-token",
             detail: [renewNote, "新建令牌后列表里仍无可用令牌"].filter(Boolean).join("；") },
       response: r,
@@ -302,6 +309,22 @@ function expiryText(value) {
   if (!ms) return "";
   return new Date(ms).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
 }
+
+export function expiryPhrase(ms, nowMs = Date.now()) {
+  if (ms === -1) return "永不过期";
+  if (!ms || !Number.isFinite(ms)) return "到期时间未知";
+  const hours = (ms - nowMs) / 3600_000;
+  const when = expiryText(ms);
+  if (hours < 0) return `已过期（${when}）`;
+  const h = Math.round(hours * 10) / 10;
+  return `${Number.isInteger(h) ? h : h.toFixed(1)} 小时后到期（${when}）`;
+}
+export const balanceExpiryText = (usd, ms, nowMs) =>
+  `公益余额 $${Number(usd).toFixed(2)}，${expiryPhrase(ms, nowMs)}`;
+export const apiKeyExpiryText = (ms, nowMs) =>
+  ms === -1 ? "API key 永不过期"
+  : !ms || !Number.isFinite(ms) ? "API key 到期时间未知"
+  : `API key 剩余 ${expiryPhrase(ms, nowMs)}`;
 
 // Recursively collect {key, value} pairs (lowercased keys) from a
 // payload of unknown shape, for tolerant summary parsing.
@@ -357,6 +380,7 @@ export function parsePanelQuota(payload) {
     balanceUsd: quota / QUOTA_PER_USD,
     usedUsd: usedQuota === null ? null : usedQuota / QUOTA_PER_USD,
     expiresAt: nearestExpiry(payload),
+    expiresAtMs: nearestExpiryMs(payload),
     username: String(data.username ?? data.display_name ?? data.email ?? "").trim(),
   };
 }
@@ -400,6 +424,7 @@ export function parsePublicQuotaSummary(payload) {
     balanceUsd,
     usedUsd,
     expiresAt: nearestExpiry(payload),
+    expiresAtMs: nearestExpiryMs(payload),
     username: usernameField ? usernameField.value.trim() : "",
     source: "summary",
   };
@@ -541,12 +566,13 @@ export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = global
     : "请在登录凭证里填写 12ZX 主站登录 Cookie（或 sk- 模型令牌）" };
   // Stored sk- tokens expire after 24h; with a panel token, refresh
   // (renew expired / auto-create) even when a stored key exists.
-  let tokenNote = "";
+  let tokenNote = "", keyExpiresAtMs = null;
   if (panelToken && opts.autoUpdateApiKey) {
     const pulled = await fetchApiTokenResult(panelToken, fetchImpl).catch(() => null);
     if (pulled?.apiKey) {
       if (pulled.apiKey !== apiKey) await onApiKey?.(pulled.apiKey).catch(() => {});
       apiKey = pulled.apiKey; tokenNote = pulled.note ?? "";
+      keyExpiresAtMs = pulled.keyExpiresAtMs ?? null;
     }
     else if (pulled?.detail) tokenNote = pulled.detail;
   }
@@ -691,6 +717,13 @@ export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = global
   if (exchangeMessage) parts.push(exchangeMessage);
   if (tokenNote) parts.push(tokenNote);
   if (renew?.message) parts.push(renew.message);
+  if (panelToken && opts.autoUpdateBalance) {
+    const panel = await fetchPanelQuota(panelToken, fetchImpl).catch(() => null);
+    parts.push(panel?.quota
+      ? balanceExpiryText(panel.quota.balanceUsd, panel.quota.expiresAtMs ?? null, now())
+      : "公益余额到期时间未知");
+  } else parts.push("公益余额到期时间未知");
+  parts.push(apiKeyExpiryText(keyExpiresAtMs, now()));
   if (taskInfo?.manualRemaining > 0) parts.push(`发帖/回复类每日任务还差 ${taskInfo.manualRemaining} 项，需手动完成`);
   return {
     outcome: claimed ? "claimed" : note || exchangeFailed ? "failed" : "done",
@@ -712,10 +745,10 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
     const panelToken = auth?.metadata?.panelToken;
     if (!opts.autoUpdateApiKey || !panelToken) return { apiKey: auth?.key ?? "", changed: false };
     const pulled = await fetchApiTokenResult(panelToken, fetchImpl).catch(() => null);
-    if (!pulled?.apiKey) return { apiKey: auth?.key ?? "", changed: false, detail: pulled?.detail ?? "" };
+    if (!pulled?.apiKey) return { apiKey: auth?.key ?? "", changed: false, detail: pulled?.detail ?? "", keyExpiresAtMs: null };
     const changed = pulled.apiKey !== auth.key;
     if (changed) await saveApiKey(auth, pulled.apiKey).catch(() => {});
-    return { apiKey: pulled.apiKey, changed, note: pulled.note ?? "" };
+    return { apiKey: pulled.apiKey, changed, note: pulled.note ?? "", keyExpiresAtMs: pulled.keyExpiresAtMs ?? null };
   };
   return {
     config: async (cfg) => {
@@ -813,8 +846,8 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
             windows.push({
               name: "公益余额", balance: usd, unit: "USD", aside: false,
               balanceText: `$${usd.toFixed(2)}`,
-              ...(panel.quota.usedUsd !== null ? { display: `已用 $${panel.quota.usedUsd.toFixed(2)}${panel.quota.expiresAt ? `；最近一批 ${panel.quota.expiresAt} 到期` : ""}` }
-                : panel.quota.expiresAt ? { display: `最近一批 ${panel.quota.expiresAt} 到期` } : {}),
+              display: balanceExpiryText(usd, panel.quota.expiresAtMs ?? null)
+                + (panel.quota.usedUsd !== null ? `；已用 $${panel.quota.usedUsd.toFixed(2)}` : ""),
             });
           } else errors.push(panel.error);
         }
@@ -833,6 +866,8 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
             else if (!windows.length) errors.push("主站用户信息里没有算力字段，无法显示额度");
           }
         }
+        if (windows.length) windows.push({ name: "API key", aside: true,
+          display: apiKeyExpiryText(refreshed.keyExpiresAtMs ?? null) });
         if (!panelToken && !cookie)
           errors.push("当前只有 sk- 令牌；补填 api 站网页登录令牌可看公益余额，补填主站 Cookie 可看算力并自动签到");
         if (!windows.length)

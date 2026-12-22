@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, fetchApiTokenResult, renewBalance, create12zxPlugin, parsePublicQuotaSummary, fetchPanelQuota } from "../src/12zx.mjs";
+import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, fetchApiTokenResult, renewBalance, create12zxPlugin, parsePublicQuotaSummary, fetchPanelQuota, balanceExpiryText, apiKeyExpiryText } from "../src/12zx.mjs";
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
@@ -413,7 +413,7 @@ test("usage: panel quota converts to USD and shows points", async () => {
   const fetchImpl = async (url) => {
     const u = String(url);
     if (u.endsWith("/api/token?p=0")) return json({ success: true, data: [{ id: 1, key: "current", status: 1, expired_time: -1 }] });
-    if (u.endsWith("/api/user/self")) return json({ success: true, data: { id: 42, username: "eran", quota: 560351647, used_quota: 500000, quota_expires_at: 1766534400 } });
+    if (u.endsWith("/api/user/self")) return json({ success: true, data: { id: 42, username: "eran", quota: 560351647, used_quota: 500000, quota_expires_at: Math.floor(Date.now()/1000)+23*3600 } });
     if (u.endsWith("/api/auth/user")) return json({ user: { id: "u1", username: "eran", points: 46, level: 2 } });
     return json({}, 404);
   };
@@ -423,15 +423,17 @@ test("usage: panel quota converts to USD and shows points", async () => {
   assert.equal(usage.balance, "$1120.70");
   assert.equal(usage.windows[0].name, "公益余额");
   assert.ok(Math.abs(usage.windows[0].balance - 1120.703294) < 1e-9);
+  assert.match(usage.windows[0].display, /公益余额 \$1120\.70，.*小时后到期（.*）/);
   assert.match(usage.windows[0].display, /已用 \$1\.00/);
-  assert.match(usage.windows[0].display, /最近一批 .*到期/);
   assert.deepEqual(usage.windows[1], { name: "算力", balance: 46, aside: true });
+  assert.equal(usage.windows[2].display, "API key 永不过期");
 });
 
 test("usage: cookie-only fallback and explicit failures", async () => {
   const cookiePlugin = create12zxPlugin({ fetchImpl: async () => json({ user: { points: 12, level: 1 } }) });
   const cookieUsage = await cookiePlugin.auth.usage(async () => ({ key: "sk-x", metadata: { cookie: COOKIE } }));
-  assert.deepEqual(cookieUsage.windows, [{ name: "算力", balance: 12, aside: true }]);
+  assert.deepEqual(cookieUsage.windows, [{ name: "算力", balance: 12, aside: true },
+    { name: "API key", aside: true, display: "API key 到期时间未知" }]);
 
   const failPlugin = create12zxPlugin({ fetchImpl: async () => json({ success: false, message: "bad" }, 401) });
   const failed = await failPlugin.auth.usage(async () => ({ key: "sk-x", metadata: { panelToken: "webtoken123456" } }));
@@ -454,7 +456,7 @@ test("options: auto balance/key/renew switches off do not refresh", async () => 
   const seen = [];
   const result = await zxCheckin({
     cookie: COOKIE, apiKey: "sk-x", panelToken: "webtoken123456", stateDir,
-    options: { "自动更新APIkey": false, "自动续期余额": false },
+    options: { "自动更新余额": false, "自动更新APIkey": false, "自动续期余额": false },
     fetchImpl: async (url) => {
       const u = String(url); seen.push(u);
       if (u.endsWith("/api/auth/user")) return json({ user: { id: "u1", points: 0, checked_in_today: true, last_checkin_date: today } });
@@ -535,4 +537,32 @@ test("fetchPanelQuota prefers summary, falls back to /api/user/self", async () =
       ? json({ success: true, data: { hello: "world" } })
       : json({ success: true, data: { quota: 1000000 } }));
   assert.equal(unparseable.quota.balanceUsd, 2);
+});
+
+test("expiry text: balance and api key hours + concrete time, unknown fallback", () => {
+  const now = Date.parse("2026-12-22T19:00:00+08:00");
+  assert.match(balanceExpiryText(1170.7, now + 23.5*3600_000, now),
+    /公益余额 \$1170\.70，23\.5 小时后到期（2026\/12\/23 18:30:00）/);
+  assert.match(apiKeyExpiryText(now + 12*3600_000, now),
+    /API key 剩余 12 小时后到期（2026\/12\/23 07:00:00）/);
+  assert.equal(balanceExpiryText(10, null, now), "公益余额 $10.00，到期时间未知");
+  assert.equal(apiKeyExpiryText(null, now), "API key 到期时间未知");
+  assert.equal(apiKeyExpiryText(-1, now), "API key 永不过期");
+});
+
+test("checkin message names balance and api key expiry", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "gongyi-"));
+  const today = new Date(Date.now() + 8*3600_000).toISOString().slice(0,10);
+  const exp = Math.floor(Date.now()/1000) + 20*3600;
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/token?p=0")) return json({ success:true, data:[{ id:1, key:"current", status:1, expired_time: exp }] });
+    if (u.endsWith("/public-quota/summary")) return json({ success:true, data:{ balance: 1170.7, nearest_expire_at: exp } });
+    if (u.endsWith("/api/auth/user")) return json({ user:{ id:"u1", points:0, checked_in_today:true, last_checkin_date: today } });
+    if (u.includes("/api/user/exchange")) return json({ account:{ userId:"u1", level:1 }, orders:[], offers:[{ id:"public-ai", linked:true, maxPoints:0, rate:10 }] });
+    return json({}, 404);
+  };
+  const r = await zxCheckin({ cookie: COOKIE, apiKey:"sk-current", panelToken:"webtoken123456", stateDir, fetchImpl });
+  assert.match(r.message, /公益余额 \$1170\.70，.*小时后到期（.*）/);
+  assert.match(r.message, /API key 剩余 .*小时后到期（.*）/);
 });

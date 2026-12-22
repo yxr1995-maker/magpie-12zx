@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-22
+
+### Added
+
+- 额度与签到结果明确显示到期时间：「公益余额 $X，X 小时后到期（具体时间）」与「API key 剩余 X 小时后到期（具体时间）」。余额到期取余额汇总/用户信息最近一批额度到期字段，key 到期取 `/api/token` 列表当前 key 的 `expired_time`；解析不到写「到期时间未知」，永不过期写「永不过期」。
+
 ## [0.1.6] - 2026-12-22
 
 ### Changed
