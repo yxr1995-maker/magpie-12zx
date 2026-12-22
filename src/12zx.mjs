@@ -150,13 +150,16 @@ const pickToken = (list) => {
   return "";
 };
 
-// Pull an existing inference token from the api panel using the api
-// panel token/PAT (NOT the main-site Cookie; verified live that the api
-// site has its own session).
+// Pull an inference token from the api panel using the api panel
+// token/PAT (NOT the main-site Cookie; verified live that the api
+// site has its own session). Panel sk- tokens expire after a fixed
+// 24h on this 公益站, so when none is enabled+unexpired we create a
+// fresh one (POST /api/token, UNVERIFIED; expired_time omitted so
+// the server applies its fixed 24h) and list again.
 // Returns { apiKey } on success, or { apiKey: "", errorKind } where
 // errorKind is "invalid" (panel rejected the credential), "no-token"
-// (credential fine but no enabled, unexpired token on the panel), or
-// "unreachable" (network / unexpected response).
+// (credential fine but no usable token and auto-create failed; the
+// server message is in `detail`), or "unreachable".
 export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fetch) {
   const clean = typeof panelToken === "string" ? panelToken.trim() : "";
   if (!clean || /^sk-/.test(clean)) return { apiKey: "", errorKind: "invalid" };
@@ -172,21 +175,40 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
     }
     return { status: 404, ok: false, payload: undefined };
   };
-  const interpret = (r) => {
-    if (r.ok && r.payload?.success !== false) {
-      const list = tokenListOf(r.payload);
-      if (list) {
-        const apiKey = pickToken(list);
-        return apiKey ? { apiKey } : { apiKey: "", errorKind: "no-token" };
-      }
-      return null; // unexpected shape; caller may retry with user header
-    }
-    return null;
+  const detailOf = (r) => {
+    const msg = r.payload?.message ?? r.payload?.error?.message ?? r.payload?.error;
+    return (typeof msg === "string" && msg.trim() ? msg.trim() : `HTTP ${r.status}`).slice(0, 200);
+  };
+  // Resolve with the auth headers that worked: pick a usable token,
+  // or auto-create one and re-list. Returns null when this attempt's
+  // auth was rejected / shape unexpected, so the caller can retry
+  // with the New-Api-User header.
+  const resolve = async (extra) => {
+    const r = await listOnce(extra);
+    if (!r.ok || r.payload?.success === false) return { result: null, response: r };
+    const list = tokenListOf(r.payload);
+    if (!list) return { result: null, response: r };
+    const apiKey = pickToken(list);
+    if (apiKey) return { result: { apiKey }, response: r };
+    const created = await requestJSON(fetchImpl, new URL("/api/token", ZX.apiOrigin), {
+      method: "POST", headers: headers(extra),
+      body: { name: "magpie-12zx", unlimited_quota: true },
+    });
+    if (!created.ok || created.payload?.success === false)
+      return { result: { apiKey: "", errorKind: "no-token", detail: detailOf(created) }, response: r };
+    const again = await listOnce(extra);
+    const list2 = again.ok && again.payload?.success !== false ? tokenListOf(again.payload) : null;
+    const fresh = list2 ? pickToken(list2) : "";
+    return {
+      result: fresh ? { apiKey: fresh }
+        : { apiKey: "", errorKind: "no-token", detail: "新建令牌后列表里仍无可用令牌" },
+      response: r,
+    };
   };
 
-  let r = await listOnce();
-  let result = interpret(r);
-  if (result) return result;
+  let attempt = await resolve();
+  if (attempt.result) return attempt.result;
+  let r = attempt.response;
 
   // Bearer alone was rejected (401/403, or new-api style 200 +
   // success:false): resolve the user id via /api/user/self and retry
@@ -197,9 +219,9 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
   const userId = self.ok && self.payload?.success !== false
     ? String(selfData?.id ?? selfData?.user_id ?? "").trim() : "";
   if (userId) {
-    r = await listOnce({ "new-api-user": userId });
-    result = interpret(r);
-    if (result) return result;
+    attempt = await resolve({ "new-api-user": userId });
+    if (attempt.result) return attempt.result;
+    r = attempt.response;
   }
   if (r.status === 401 || r.status === 403 || self.status === 401 || self.status === 403
     || r.payload?.success === false || self.payload?.success === false)
@@ -504,7 +526,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}
               .catch(() => ({ apiKey: "", errorKind: "unreachable" }));
             apiKey = pulled.apiKey;
             if (!apiKey) return { type: "failed", error: pulled.errorKind === "no-token"
-              ? "网页登录令牌有效，但 api 面板上没有启用且未过期的 sk- 令牌。请到 api.12zx.net「令牌管理」新建或启用一个令牌，再重新登录"
+              ? `网页登录令牌有效，但 api 面板上没有启用且未过期的 sk- 令牌，自动新建也失败${pulled.detail ? `（${pulled.detail}）` : ""}。请到 api.12zx.net「令牌管理」手动新建一个令牌，再重新登录`
               : pulled.errorKind === "invalid"
                 ? "api 站网页登录令牌无效或已过期。请重新登录 api.12zx.net，在个人设置-访问凭证里复制当前网页登录令牌再填"
                 : "连接 api.12zx.net 面板失败，请检查网络/代理后重试" };

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-22
+
+### Fixed
+
+- 面板 `sk-` 令牌过期时间固定 24 小时（公益站固定），过期后网页登录令牌登录报「没有启用且未过期的 sk- 令牌」。现列表无可用令牌时自动 `POST /api/token` 新建一个（name `magpie-12zx`，不传 `expired_time` 让服务端固定 24 小时）再重新拉列表；签到流程同样受益。新建失败保留原报错并附服务端 message。新建接口为推断，未实测。
+
 ## [0.1.2] - 2026-12-22
 
 ### Fixed

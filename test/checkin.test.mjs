@@ -133,11 +133,62 @@ test("fetchApiTokenResult distinguishes invalid vs no usable token", async () =>
     ? json({ success: true, data: [{ id: 1, key: "offkey", status: 2, expired_time: -1 }] })
     : json({}, 404);
   assert.deepEqual(await fetchApiTokenResult("webtoken123456", noToken),
-    { apiKey: "", errorKind: "no-token" });
+    { apiKey: "", errorKind: "no-token", detail: "HTTP 404" });
 
   const invalid = async () => json({ success: false, message: "unauthorized" }, 401);
   assert.deepEqual(await fetchApiTokenResult("badtoken123456", invalid),
     { apiKey: "", errorKind: "invalid" });
+});
+
+test("fetchApiToken auto-creates a token when all panel tokens expired", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const calls = [];
+  let created = false;
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    calls.push(`${init.method ?? "GET"} ${u.replace("https://api.12zx.net", "")}`);
+    if (u.endsWith("/api/token") && init.method === "POST") {
+      assert.deepEqual(JSON.parse(init.body), { name: "magpie-12zx", unlimited_quota: true });
+      created = true;
+      return json({ success: true, data: { id: 7 } });
+    }
+    if (u.endsWith("/api/token?p=0")) return json({ success: true, data: created
+      ? [{ id: 7, key: "freshkey42", status: 1, expired_time: nowSec + 86400 }]
+      : [{ id: 1, key: "oldkey", status: 1, expired_time: nowSec - 60 }] });
+    return json({}, 404);
+  };
+  assert.equal(await fetchApiToken("webtoken123456", fetchImpl), "sk-freshkey42");
+  assert.deepEqual(calls, ["GET /api/token?p=0", "POST /api/token", "GET /api/token?p=0"]);
+});
+
+test("fetchApiToken auto-create failure keeps no-token with server detail", async () => {
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/api/token") && init.method === "POST")
+      return json({ success: false, message: "令牌数量已达上限" });
+    if (u.endsWith("/api/token?p=0")) return json({ success: true, data: [] });
+    return json({}, 404);
+  };
+  assert.deepEqual(await fetchApiTokenResult("webtoken123456", fetchImpl),
+    { apiKey: "", errorKind: "no-token", detail: "令牌数量已达上限" });
+});
+
+test("fetchApiToken auto-create reuses New-Api-User header", async () => {
+  let created = false;
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    const h = new Headers(init.headers);
+    if (u.endsWith("/api/user/self")) return json({ success: true, data: { id: 42 } });
+    if (h.get("new-api-user") !== "42") return json({ success: false, message: "missing user" }, 401);
+    if (u.endsWith("/api/token") && init.method === "POST") {
+      created = true;
+      return json({ success: true });
+    }
+    if (u.endsWith("/api/token?p=0")) return json({ success: true, data: created
+      ? [{ id: 8, key: "userkey8", status: 1, expired_time: -1 }] : [] });
+    return json({}, 404);
+  };
+  assert.equal(await fetchApiToken("webtoken123456", fetchImpl), "sk-userkey8");
 });
 
 test("fetchApiToken retries with New-Api-User after /api/user/self", async () => {
