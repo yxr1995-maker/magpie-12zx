@@ -321,8 +321,10 @@ export function expiryPhrase(ms, nowMs = Date.now()) {
   const h = Math.round(hours * 10) / 10;
   return `${Number.isInteger(h) ? h : h.toFixed(1)} 小时后到期（${when}）`;
 }
-export const balanceExpiryText = (usd, ms, nowMs) =>
-  `公益余额 $${Number(usd).toFixed(2)}，${expiryPhrase(ms, nowMs)}`;
+export const balanceExpiryText = (usd, ms, nowMs, expiring24hUsd) =>
+  `公益余额 $${Number(usd).toFixed(2)}，${expiryPhrase(ms, nowMs)}`
+  + (typeof expiring24hUsd === "number" && Number.isFinite(expiring24hUsd)
+    ? `，24 小时内到期 $${expiring24hUsd.toFixed(2)}` : "");
 export const apiKeyExpiryText = (ms, nowMs) =>
   ms === -1 ? "API key 永不过期"
   : !ms || !Number.isFinite(ms) ? "API key 到期时间未知"
@@ -394,6 +396,28 @@ export function parsePanelQuota(payload) {
 // a huge integer that can only be quota units.
 export function parsePublicQuotaSummary(payload) {
   if (!object(payload) && !Array.isArray(payload)) return null;
+  // Verified fields (frontend bundle 2026-12-22): data.balance (USD),
+  // data.nearest_expiry_at (seconds timestamp), data.expiring_quota_24h.
+  const data = object(payload?.data) ? payload.data : payload;
+  if (object(data) && num(data.balance) !== null) {
+    const exp = num(data.nearest_expiry_at);
+    const expiresAtMs = exp !== null && exp > 0 ? (exp < 1e12 ? exp * 1000 : exp) : nearestExpiryMs(payload);
+    const exp24 = num(data.expiring_quota_24h);
+    const usernameField0 = collectFields(payload)
+      .find(({ key, value }) => /^(username|display_name|email)$/.test(key) && typeof value === "string" && value.trim());
+    return {
+      quota: data.balance * QUOTA_PER_USD,
+      usedQuota: null,
+      balanceUsd: data.balance,
+      usedUsd: null,
+      expiring24hUsd: exp24 === null ? null
+        : (Number.isInteger(exp24) && exp24 >= 10_000_000 ? exp24 / QUOTA_PER_USD : exp24),
+      expiresAt: expiresAtMs ? expiryText(expiresAtMs) : "",
+      expiresAtMs,
+      username: usernameField0 ? usernameField0.value.trim() : "",
+      source: "summary",
+    };
+  }
   const fields = collectFields(payload)
     .map(({ key, value }) => ({ key, value, n: num(value) }))
     .filter(({ n }) => n !== null && n >= 0);
@@ -425,6 +449,7 @@ export function parsePublicQuotaSummary(payload) {
     usedQuota: usedUsd === null ? null : usedUsd * QUOTA_PER_USD,
     balanceUsd,
     usedUsd,
+    expiring24hUsd: null,
     expiresAt: nearestExpiry(payload),
     expiresAtMs: nearestExpiryMs(payload),
     username: usernameField ? usernameField.value.trim() : "",
@@ -722,7 +747,7 @@ export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = global
   if (panelToken && opts.autoUpdateBalance) {
     const panel = await fetchPanelQuota(panelToken, fetchImpl).catch(() => null);
     parts.push(panel?.quota
-      ? balanceExpiryText(panel.quota.balanceUsd, panel.quota.expiresAtMs ?? null, now())
+      ? balanceExpiryText(panel.quota.balanceUsd, panel.quota.expiresAtMs ?? null, now(), panel.quota.expiring24hUsd)
       : "公益余额到期时间未知");
   } else parts.push("公益余额到期时间未知");
   parts.push(apiKeyExpiryText(keyExpiresAtMs, now()));
@@ -767,8 +792,27 @@ export function createExpiryScheduler({ check, intervalMs = EXPIRY_CHECK_INTERVA
   };
 }
 
-export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, options, client, scheduler: schedulerOpts, now = Date.now, log = console } = {}) {
-  const opts = pluginOptions(options);
+export const PLUGIN_SWITCHES = [
+  { key: "auto_update_balance", label: "自动更新余额", default: true,
+    description: "每次读取额度时实时刷新公益余额与到期时间；关闭后不发请求并提示已关闭。" },
+  { key: "auto_update_api_key", label: "自动更新APIkey", default: true,
+    description: "签到、额度读取、模型列表遇 key 过期/401 或过期前 1 小时，用网页登录令牌自动续期或新建令牌并保存替换。" },
+  { key: "auto_renew_balance", label: "自动续期余额", default: true,
+    description: "签到末尾及过期前 1 小时自动续期公益余额 24 小时；被 Turnstile 人机验证拒绝时提示手动点续期。" },
+];
+export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, options, client, scheduler: schedulerOpts, now = Date.now, log = console, magpieOption } = {}) {
+  // Magpie provider switches (auth.options) are read live via
+  // input.magpie.option(providerId, key); fall back to plugin options.
+  const switchValue = (key) => {
+    try { const v = magpieOption?.(ZX.id, key); return typeof v === "boolean" ? v : undefined; }
+    catch { return undefined; }
+  };
+  const opts = pluginOptions({
+    ...(options ?? {}),
+    ...(switchValue("auto_update_balance") !== undefined ? { "自动更新余额": switchValue("auto_update_balance") } : {}),
+    ...(switchValue("auto_update_api_key") !== undefined ? { "自动更新APIkey": switchValue("auto_update_api_key") } : {}),
+    ...(switchValue("auto_renew_balance") !== undefined ? { "自动续期余额": switchValue("auto_renew_balance") } : {}),
+  });
   const saveApiKey = async (auth, apiKey) => {
     if (!auth || !apiKey || auth.key === apiKey) return false;
     const body = { ...auth, type: "api", key: apiKey, metadata: { ...(auth.metadata ?? {}) } };
@@ -806,7 +850,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
     if (opts.autoUpdateBalance && opts.autoRenewBalance) {
       const panel = await fetchPanelQuota(panelToken, fetchImpl).catch(() => null);
       if (panel?.quota) {
-        notes.push(balanceExpiryText(panel.quota.balanceUsd, panel.quota.expiresAtMs ?? null, now()));
+        notes.push(balanceExpiryText(panel.quota.balanceUsd, panel.quota.expiresAtMs ?? null, now(), panel.quota.expiring24hUsd));
         if (shouldRenewBeforeExpiry(panel.quota.expiresAtMs, now())) {
           const renew = await renewBalance(panelToken, fetchImpl).catch(() => null);
           if (renew?.message) notes.push(renew.message);
@@ -836,6 +880,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
     },
     auth: {
       provider: ZX.id,
+      options: PLUGIN_SWITCHES,
       methods: [{
         type: "api",
         label: "网页登录令牌 / sk- 令牌 + 主站 Cookie（选填）",
@@ -924,7 +969,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
             windows.push({
               name: "公益余额", balance: usd, unit: "USD", aside: false,
               balanceText: `$${usd.toFixed(2)}`,
-              display: balanceExpiryText(usd, panel.quota.expiresAtMs ?? null)
+              display: balanceExpiryText(usd, panel.quota.expiresAtMs ?? null, undefined, panel.quota.expiring24hUsd)
                 + (panel.quota.usedUsd !== null ? `；已用 $${panel.quota.usedUsd.toFixed(2)}` : ""),
             });
           } else errors.push(panel.error);
@@ -958,7 +1003,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
       async checkin(getAuth) {
         ensureScheduler(getAuth);
         const auth = await getAuth();
-        return zxCheckin({ cookie: auth?.metadata?.cookie, apiKey: auth?.key, panelToken: auth?.metadata?.panelToken, fetchImpl, stateDir, options, onApiKey: (key) => saveApiKey(auth, key) });
+        return zxCheckin({ cookie: auth?.metadata?.cookie, apiKey: auth?.key, panelToken: auth?.metadata?.panelToken, fetchImpl, stateDir, options: { "自动更新余额": opts.autoUpdateBalance, "自动更新APIkey": opts.autoUpdateApiKey, "自动续期余额": opts.autoRenewBalance }, onApiKey: (key) => saveApiKey(auth, key) });
       },
     },
     provider: {

@@ -618,3 +618,22 @@ test("expiry watcher: key <1h auto-creates, balance <1h renew attempt logs Turns
   assert.ok(logs.some((m) => /Turnstile/.test(m)));
   plugin.dispose();
 });
+
+test("parsePublicQuotaSummary: verified balance/nearest_expiry_at/expiring_quota_24h", () => {
+  const expSec = Math.floor(Date.now() / 1000) + 20 * 3600;
+  const q = parsePublicQuotaSummary({ success: true, data: { balance: 1163.5, nearest_expiry_at: expSec, expiring_quota_24h: 1163.5 } });
+  assert.equal(q.balanceUsd, 1163.5);
+  assert.equal(q.expiresAtMs, expSec * 1000);
+  assert.equal(q.expiring24hUsd, 1163.5);
+  assert.match(balanceExpiryText(q.balanceUsd, q.expiresAtMs, Date.now(), q.expiring24hUsd), /公益余额 \$1163\.50，.*小时后到期.*24 小时内到期 \$1163\.50/);
+});
+
+test("auth.options declares three default-on switches; magpieOption overrides", async () => {
+  const plugin = create12zxPlugin({ fetchImpl: async () => { throw new Error("no net"); } });
+  assert.deepEqual(plugin.auth.options.map((o) => [o.key, o.default]),
+    [["auto_update_balance", true], ["auto_update_api_key", true], ["auto_renew_balance", true]]);
+  const off = create12zxPlugin({ magpieOption: (id, key) => key === "auto_update_balance" ? false : undefined,
+    fetchImpl: async () => { throw new Error("no net"); } });
+  const usage = await off.auth.usage(async () => ({ key: "sk-x", metadata: {} }));
+  assert.match(usage.error, /自动更新余额已关闭/);
+});

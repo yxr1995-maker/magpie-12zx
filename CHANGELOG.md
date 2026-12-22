@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] - 2026-12-22
+
+### Fixed
+
+- 余额到期时间没显示：余额汇总改明确解析实测字段 `balance`（美元）、`nearest_expiry_at`（秒级时间戳）、`expiring_quota_24h`，额度/签到/定时检查显示「公益余额 $X，Y 小时后到期（具体时间），24 小时内到期 $Z」。
+- 设置页看不到三个自动开关：此前只在 package.json `magpie.options` 写了示例值，供应商设置页不渲染。现按 Magpie 官方插件规范在 `auth.options` 声明三个开关（自动更新余额/自动更新APIkey/自动续期余额，默认开），出现在 12ZX 供应商设置页的 Plugin options 区，值经 `input.magpie.option` 实时读取；旧 JSON 选项仍兼容。
+
 ## [0.1.7] - 2026-12-22
 
 ### Added
