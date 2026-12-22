@@ -67,12 +67,16 @@ export const ZX = {
   // console button. Tried in order (POST, panel token Bearer); only
   // 404/405 falls through to the next candidate.
   renewPaths: [
-    "/api/v1/balance/renew",
-    "/api/balance/renew",
-    "/api/v1/quota/renew",
     "/api/user/balance/renew",
-    "/api/v1/user/balance/renew",
+    "/api/balance/renew",
+    "/api/v1/balance/renew",
+    "/api/user/quota/renew",
     "/api/quota/renew",
+    "/api/v1/quota/renew",
+    "/api/user/wallet/renew",
+    "/api/wallet/renew",
+    "/api/user/balance/extend",
+    "/api/balance/extend",
   ],
 };
 const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
@@ -153,9 +157,11 @@ const pickToken = (list) => {
 // Pull an inference token from the api panel using the api panel
 // token/PAT (NOT the main-site Cookie; verified live that the api
 // site has its own session). Panel sk- tokens expire after a fixed
-// 24h on this 公益站, so when none is enabled+unexpired we create a
-// fresh one (POST /api/token, UNVERIFIED; expired_time omitted so
-// the server applies its fixed 24h) and list again.
+// 24h on this 公益站 (max 3 enabled; the console's 续期 24 小时
+// button may require a captcha). When none is enabled+unexpired we
+// first try renewing an expired token (UNVERIFIED candidate paths),
+// then create a fresh one (POST /api/token, UNVERIFIED;
+// expired_time omitted so the server applies its fixed 24h).
 // Returns { apiKey } on success, or { apiKey: "", errorKind } where
 // errorKind is "invalid" (panel rejected the credential), "no-token"
 // (credential fine but no usable token and auto-create failed; the
@@ -179,10 +185,11 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
     const msg = r.payload?.message ?? r.payload?.error?.message ?? r.payload?.error;
     return (typeof msg === "string" && msg.trim() ? msg.trim() : `HTTP ${r.status}`).slice(0, 200);
   };
+  const needsCaptcha = (detail) => /人机|验证码|captcha|turnstile|hcaptcha/i.test(detail);
   // Resolve with the auth headers that worked: pick a usable token,
-  // or auto-create one and re-list. Returns null when this attempt's
-  // auth was rejected / shape unexpected, so the caller can retry
-  // with the New-Api-User header.
+  // else renew an expired one, else auto-create and re-list.
+  // Returns null when this attempt's auth was rejected / shape
+  // unexpected, so the caller can retry with New-Api-User.
   const resolve = async (extra) => {
     const r = await listOnce(extra);
     if (!r.ok || r.payload?.success === false) return { result: null, response: r };
@@ -190,18 +197,61 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
     if (!list) return { result: null, response: r };
     const apiKey = pickToken(list);
     if (apiKey) return { result: { apiKey }, response: r };
+    const relist = async () => {
+      const again = await listOnce(extra);
+      const list2 = again.ok && again.payload?.success !== false ? tokenListOf(again.payload) : null;
+      return list2 ? pickToken(list2) : "";
+    };
+    // 1) Renew an expired token (newest first, at most 3). Candidate
+    // paths are UNVERIFIED; only 404/405 falls through.
+    let renewDetail = "";
+    const expired = list.filter(object)
+      .filter((t) => t.id !== undefined && t.id !== null && tokenExpired(t)
+        && normalizeKey(t.key ?? t.token ?? t.value ?? t.apiKey))
+      .sort((a, b) => (num(b.expired_time) ?? 0) - (num(a.expired_time) ?? 0))
+      .slice(0, 3);
+    renewLoop: for (const t of expired) {
+      const id = encodeURIComponent(String(t.id));
+      for (const [path, body] of [
+        [`/api/token/${id}/renew`, {}],
+        ["/api/token/renew", { id: t.id }],
+        [`/api/token/${id}/extend`, {}],
+        ["/api/token/extend", { id: t.id }],
+      ]) {
+        const ren = await requestJSON(fetchImpl, new URL(path, ZX.apiOrigin), {
+          method: "POST", headers: headers(extra), body,
+        });
+        if (ren.status === 404 || ren.status === 405) continue;
+        if (ren.ok && ren.payload?.success !== false) {
+          const renewed = await relist();
+          if (renewed)
+            return { result: { apiKey: renewed, note: "已续期已有令牌 24 小时" }, response: r };
+          renewDetail = "续期接口返回成功，但列表里仍无可用令牌";
+          break renewLoop;
+        }
+        renewDetail = detailOf(ren);
+        break renewLoop; // captcha / rejection: other paths won't help
+      }
+    }
+    const renewNote = renewDetail
+      ? needsCaptcha(renewDetail)
+        ? "续期需人机验证，请到 api.12zx.net 令牌管理手动点「续期 24 小时」"
+        : `续期失败（${renewDetail}）`
+      : "";
+    // 2) Auto-create a fresh token.
     const created = await requestJSON(fetchImpl, new URL("/api/token", ZX.apiOrigin), {
       method: "POST", headers: headers(extra),
       body: { name: "magpie-12zx", unlimited_quota: true },
     });
     if (!created.ok || created.payload?.success === false)
-      return { result: { apiKey: "", errorKind: "no-token", detail: detailOf(created) }, response: r };
-    const again = await listOnce(extra);
-    const list2 = again.ok && again.payload?.success !== false ? tokenListOf(again.payload) : null;
-    const fresh = list2 ? pickToken(list2) : "";
+      return { result: { apiKey: "", errorKind: "no-token",
+        detail: [renewNote, `自动新建失败：${detailOf(created)}`].filter(Boolean).join("；") }, response: r };
+    const fresh = await relist();
     return {
-      result: fresh ? { apiKey: fresh }
-        : { apiKey: "", errorKind: "no-token", detail: "新建令牌后列表里仍无可用令牌" },
+      result: fresh
+        ? { apiKey: fresh, note: [renewNote, "已自动新建令牌（24 小时有效）"].filter(Boolean).join("；") }
+        : { apiKey: "", errorKind: "no-token",
+            detail: [renewNote, "新建令牌后列表里仍无可用令牌"].filter(Boolean).join("；") },
       response: r,
     };
   };
@@ -249,6 +299,8 @@ export async function renewBalance(panelToken, fetchImpl = globalThis.fetch) {
       return { status: "ok", message: "公益余额已续期 24 小时" };
     const detail = typeof r.payload?.message === "string" ? r.payload.message
       : typeof r.payload?.error === "string" ? r.payload.error : `HTTP ${r.status}`;
+    if (/人机|验证码|captcha|turnstile|hcaptcha/i.test(detail))
+      return { status: "failed", message: "公益余额续期需人机验证，请到 api.12zx.net 手动续期 24 小时（不影响签到兑换）" };
     return { status: "failed", message: `余额续期失败：${detail}（不影响签到兑换）` };
   }
   return { status: "failed", message: "余额续期失败：续期接口未找到（路径未实测，不影响签到兑换）" };
@@ -342,7 +394,14 @@ export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = global
   if (!clean) return { outcome: "ineligible", message: apiKey
     ? "当前只有 sk- 令牌，可正常推理；补填 www.12zx.net 登录 Cookie 后才能自动签到/兑换"
     : "请在登录凭证里填写 12ZX 主站登录 Cookie（或 sk- 模型令牌）" };
-  if (!apiKey && panelToken) apiKey = await fetchApiToken(panelToken, fetchImpl).catch(() => "");
+  // Stored sk- tokens expire after 24h; with a panel token, refresh
+  // (renew expired / auto-create) even when a stored key exists.
+  let tokenNote = "";
+  if (panelToken) {
+    const pulled = await fetchApiTokenResult(panelToken, fetchImpl).catch(() => null);
+    if (pulled?.apiKey) { apiKey = pulled.apiKey; tokenNote = pulled.note ?? ""; }
+    else if (pulled?.detail) tokenNote = pulled.detail;
+  }
   const today = dayOf(now());
   const state = await loadState(clean, stateDir);
   const main = (path, method = "GET", body) => requestJSON(fetchImpl, new URL(path, ZX.mainOrigin), {
@@ -480,6 +539,7 @@ export async function zxCheckin({ cookie, apiKey, panelToken, fetchImpl = global
   if (aiNote) parts.push(aiNote);
   if (pointsAfter !== null) parts.push(`当前 ${pointsAfter} 算力`);
   if (exchangeMessage) parts.push(exchangeMessage);
+  if (tokenNote) parts.push(tokenNote);
   if (renew?.message) parts.push(renew.message);
   if (taskInfo?.manualRemaining > 0) parts.push(`发帖/回复类每日任务还差 ${taskInfo.manualRemaining} 项，需手动完成`);
   return {
@@ -526,7 +586,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir } = {}
               .catch(() => ({ apiKey: "", errorKind: "unreachable" }));
             apiKey = pulled.apiKey;
             if (!apiKey) return { type: "failed", error: pulled.errorKind === "no-token"
-              ? `网页登录令牌有效，但 api 面板上没有启用且未过期的 sk- 令牌，自动新建也失败${pulled.detail ? `（${pulled.detail}）` : ""}。请到 api.12zx.net「令牌管理」手动新建一个令牌，再重新登录`
+              ? `网页登录令牌有效，但 api 面板上没有启用且未过期的 sk- 令牌${pulled.detail ? `：${pulled.detail}` : ""}。请到 api.12zx.net「令牌管理」手动续期或新建一个令牌，再重新登录`
               : pulled.errorKind === "invalid"
                 ? "api 站网页登录令牌无效或已过期。请重新登录 api.12zx.net，在个人设置-访问凭证里复制当前网页登录令牌再填"
                 : "连接 api.12zx.net 面板失败，请检查网络/代理后重试" };

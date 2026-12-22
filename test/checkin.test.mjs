@@ -133,7 +133,7 @@ test("fetchApiTokenResult distinguishes invalid vs no usable token", async () =>
     ? json({ success: true, data: [{ id: 1, key: "offkey", status: 2, expired_time: -1 }] })
     : json({}, 404);
   assert.deepEqual(await fetchApiTokenResult("webtoken123456", noToken),
-    { apiKey: "", errorKind: "no-token", detail: "HTTP 404" });
+    { apiKey: "", errorKind: "no-token", detail: "自动新建失败：HTTP 404" });
 
   const invalid = async () => json({ success: false, message: "unauthorized" }, 401);
   assert.deepEqual(await fetchApiTokenResult("badtoken123456", invalid),
@@ -158,7 +158,51 @@ test("fetchApiToken auto-creates a token when all panel tokens expired", async (
     return json({}, 404);
   };
   assert.equal(await fetchApiToken("webtoken123456", fetchImpl), "sk-freshkey42");
-  assert.deepEqual(calls, ["GET /api/token?p=0", "POST /api/token", "GET /api/token?p=0"]);
+  assert.deepEqual(calls, ["GET /api/token?p=0", "POST /api/token/1/renew", "POST /api/token/renew", "POST /api/token/1/extend", "POST /api/token/extend", "POST /api/token", "GET /api/token?p=0"]);
+});
+
+test("fetchApiToken renews expired token before creating", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  let renewed = false;
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/api/token/5/renew") && init.method === "POST") {
+      renewed = true;
+      return json({ success: true });
+    }
+    if (u.endsWith("/api/token") && init.method === "POST")
+      throw new Error("should not create when renew works");
+    if (u.endsWith("/api/token?p=0")) return json({ success: true, data: [
+      { id: 5, name: "default", key: "defaultkey", status: 1,
+        expired_time: renewed ? nowSec + 86400 : nowSec - 60 },
+    ]});
+    return json({}, 404);
+  };
+  const result = await fetchApiTokenResult("webtoken123456", fetchImpl);
+  assert.equal(result.apiKey, "sk-defaultkey");
+  assert.match(result.note, /已续期已有令牌 24 小时/);
+});
+
+test("fetchApiToken renew captcha falls back to auto-create with note", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  let created = false;
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/renew") && init.method === "POST")
+      return json({ success: false, message: "请完成人机验证" });
+    if (u.endsWith("/api/token") && init.method === "POST") {
+      created = true;
+      return json({ success: true });
+    }
+    if (u.endsWith("/api/token?p=0")) return json({ success: true, data: created
+      ? [{ id: 6, key: "newkey6", status: 1, expired_time: nowSec + 86400 }]
+      : [{ id: 5, name: "default", key: "defaultkey", status: 1, expired_time: nowSec - 60 }] });
+    return json({}, 404);
+  };
+  const result = await fetchApiTokenResult("webtoken123456", fetchImpl);
+  assert.equal(result.apiKey, "sk-newkey6");
+  assert.match(result.note, /续期需人机验证/);
+  assert.match(result.note, /已自动新建令牌/);
 });
 
 test("fetchApiToken auto-create failure keeps no-token with server detail", async () => {
@@ -170,7 +214,7 @@ test("fetchApiToken auto-create failure keeps no-token with server detail", asyn
     return json({}, 404);
   };
   assert.deepEqual(await fetchApiTokenResult("webtoken123456", fetchImpl),
-    { apiKey: "", errorKind: "no-token", detail: "令牌数量已达上限" });
+    { apiKey: "", errorKind: "no-token", detail: "自动新建失败：令牌数量已达上限" });
 });
 
 test("fetchApiToken auto-create reuses New-Api-User header", async () => {
@@ -292,6 +336,11 @@ test("renewBalance: success, 404 fallback, no-token skip", async () => {
 
   const failed = await renewBalance("pat_test123456", async () => json({}, 404));
   assert.equal(failed.status, "failed");
+
+  const captcha = await renewBalance("pat_test123456",
+    async () => json({ success: false, message: "需要人机验证" }));
+  assert.equal(captcha.status, "failed");
+  assert.match(captcha.message, /需人机验证.*手动续期/);
 });
 
 test("checkin renews balance at the end; renewal failure keeps outcome", async () => {
