@@ -35,9 +35,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { object, num, dayOf, requestJSON, modelRows, fetchModels } from "./util.mjs";
+import { object, num, dayOf, requestJSON, modelRows, fetchModels, connectionErrorText } from "./util.mjs";
 
-export const QUOTA_PER_USD = 500000; // new-api convention; UNVERIFIED on 12ZX
+export const QUOTA_PER_USD = 500000; // new-api convention; verified on 12ZX 2026-12-22 (summary balance 581392780 = $1162.79)
+// Summary balance/expiring values are raw quota units on 12ZX, not
+// dollars. A value above this threshold can only be quota units (a
+// six-figure dollar public-quota balance is not plausible); smaller
+// values are taken as dollars so other payload shapes are not hurt.
+const QUOTA_UNITS_THRESHOLD = 100_000;
+const maybeQuotaUnitsToUsd = (n) => n > QUOTA_UNITS_THRESHOLD ? n / QUOTA_PER_USD : n;
 export const DEFAULT_OPTIONS = {
   "自动更新余额": true,
   "自动更新APIkey": true,
@@ -311,7 +317,9 @@ export async function fetchApiTokenResult(panelToken, fetchImpl = globalThis.fet
   if (r.status === 401 || r.status === 403 || self.status === 401 || self.status === 403
     || r.payload?.success === false || self.payload?.success === false)
     return { apiKey: "", errorKind: "invalid" };
-  return { apiKey: "", errorKind: "unreachable" };
+  const conn = connectionErrorText(r.error ?? self.error);
+  return { apiKey: "", errorKind: "unreachable",
+    ...(conn ? { detail: conn } : {}) };
 }
 
 export async function fetchApiToken(panelToken, fetchImpl = globalThis.fetch) {
@@ -415,25 +423,28 @@ export function parsePanelQuota(payload) {
 // names unverified): recursively find balance/quota and expiry
 // fields. Keys mentioning quota are quota units (QUOTA_PER_USD per
 // $1); keys mentioning balance/usd are dollars, unless the value is
-// a huge integer that can only be quota units.
+// above QUOTA_UNITS_THRESHOLD and can only be quota units.
 export function parsePublicQuotaSummary(payload) {
   if (!object(payload) && !Array.isArray(payload)) return null;
-  // Verified fields (frontend bundle 2026-12-22): data.balance (USD),
+  // Verified fields (frontend bundle 2026-12-22): data.balance,
   // data.nearest_expiry_at (seconds timestamp), data.expiring_quota_24h.
+  // balance/expiring are raw quota units (verified by screenshot
+  // 2026-12-22: balance 581392780 displayed, real ~$1162.79), so
+  // convert above the threshold; small values stay dollars.
   const data = object(payload?.data) ? payload.data : payload;
   if (object(data) && num(data.balance) !== null) {
     const exp = num(data.nearest_expiry_at);
     const expiresAtMs = exp !== null && exp > 0 ? (exp < 1e12 ? exp * 1000 : exp) : nearestExpiryMs(payload);
     const exp24 = num(data.expiring_quota_24h);
+    const balanceUsd = maybeQuotaUnitsToUsd(data.balance);
     const usernameField0 = collectFields(payload)
       .find(({ key, value }) => /^(username|display_name|email)$/.test(key) && typeof value === "string" && value.trim());
     return {
-      quota: data.balance * QUOTA_PER_USD,
+      quota: balanceUsd * QUOTA_PER_USD,
       usedQuota: null,
-      balanceUsd: data.balance,
+      balanceUsd,
       usedUsd: null,
-      expiring24hUsd: exp24 === null ? null
-        : (Number.isInteger(exp24) && exp24 >= 10_000_000 ? exp24 / QUOTA_PER_USD : exp24),
+      expiring24hUsd: exp24 === null ? null : maybeQuotaUnitsToUsd(exp24),
       expiresAt: expiresAtMs ? expiryText(expiresAtMs) : "",
       expiresAtMs,
       username: usernameField0 ? usernameField0.value.trim() : "",
@@ -444,7 +455,7 @@ export function parsePublicQuotaSummary(payload) {
     .map(({ key, value }) => ({ key, value, n: num(value) }))
     .filter(({ n }) => n !== null && n >= 0);
   const toUsd = ({ key, n }) =>
-    /quota/.test(key) || (Number.isInteger(n) && n >= 10_000_000) ? n / QUOTA_PER_USD : n;
+    /quota/.test(key) ? n / QUOTA_PER_USD : maybeQuotaUnitsToUsd(n);
   const pickField = (patterns, exclude = /used|consum|spent|expir|total_?used/) => {
     for (const pattern of patterns) {
       const hit = fields.find(({ key }) => pattern.test(key) && !exclude.test(key));
@@ -493,7 +504,8 @@ export async function fetchPanelQuota(panelToken, fetchImpl = globalThis.fetch) 
   if (!r.ok || r.payload?.success === false)
     return { quota: null, error: r.status === 401 || r.status === 403 || summary.status === 401 || summary.status === 403
       ? "api 站网页登录令牌无效或已过期，无法读取公益余额，请重新登录"
-      : `读取公益余额失败（HTTP ${r.status || summary.status || "网络错误"}）` };
+      : `读取公益余额失败（${connectionErrorText(r.error ?? summary.error)
+        || `HTTP ${r.status || summary.status || "网络错误"}`}）` };
   const quota = parsePanelQuota(r.payload);
   return quota ? { quota } : { quota: null, error: "api 站余额汇总与用户信息里都没有可识别的余额字段，无法显示公益余额" };
 }
@@ -519,7 +531,7 @@ export async function renewBalance(panelToken, fetchImpl = globalThis.fetch) {
   const detail = typeof r.payload?.message === "string" && r.payload.message.trim() ? r.payload.message.trim()
     : typeof r.payload?.error === "string" && r.payload.error.trim() ? r.payload.error.trim()
     : typeof r.payload?.error?.message === "string" ? r.payload.error.message
-    : `HTTP ${r.status || "网络错误"}`;
+    : connectionErrorText(r.error) || `HTTP ${r.status || "网络错误"}`;
   return { status: "failed",
     message: `公益余额续期失败：续期需 Turnstile 人机验证，插件无验证调用被拒（${detail}），请到 api.12zx.net 手动点「公益余额续期 24 小时」（不影响签到兑换）` };
 }
@@ -952,7 +964,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
               ? `网页登录令牌有效，但 api 面板上没有启用且未过期的 sk- 令牌${pulled.detail ? `：${pulled.detail}` : ""}。请到 api.12zx.net「令牌管理」手动续期或新建一个令牌，再重新登录`
               : pulled.errorKind === "invalid"
                 ? "api 站网页登录令牌无效或已过期。请重新登录 api.12zx.net，在个人设置-访问凭证里复制当前网页登录令牌再填"
-                : "连接 api.12zx.net 面板失败，请检查网络/代理后重试" };
+                : `连接 api.12zx.net 面板失败${pulled.detail ? `（${pulled.detail}）` : ""}，请检查网络/代理后重试` };
             if (!cookie) return { type: "success", key: apiKey, metadata: { panelToken } };
             const me = await requestJSON(fetchImpl, `${ZX.mainOrigin}/api/auth/user`, {
               headers: { cookie, referer: `${ZX.mainOrigin}/`, "user-agent": USER_AGENT },

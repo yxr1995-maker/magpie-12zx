@@ -628,6 +628,29 @@ test("parsePublicQuotaSummary: verified balance/nearest_expiry_at/expiring_quota
   assert.match(balanceExpiryText(q.balanceUsd, q.expiresAtMs, Date.now(), q.expiring24hUsd), /公益余额 \$1163\.50，.*小时后到期.*24 小时内到期 \$1163\.50/);
 });
 
+test("parsePublicQuotaSummary: raw quota-unit balance converts to USD", () => {
+  // Real payload shape 2026-12-22: balance 581392780 is quota units,
+  // displayed as $581392780.00 before the fix; real value ~$1162.79.
+  const expSec = Math.floor(Date.now() / 1000) + 20 * 3600;
+  const q = parsePublicQuotaSummary({ success: true, data: {
+    balance: 581392780, nearest_expiry_at: expSec, expiring_quota_24h: 581392780 } });
+  assert.ok(Math.abs(q.balanceUsd - 1162.78556) < 1e-9);
+  assert.equal(q.balanceUsd.toFixed(2), "1162.79");
+  assert.ok(Math.abs(q.expiring24hUsd - 1162.78556) < 1e-9);
+  assert.equal(q.quota, 581392780);
+  assert.match(balanceExpiryText(q.balanceUsd, q.expiresAtMs, Date.now(), q.expiring24hUsd),
+    /公益余额 \$1162\.79，.*小时后到期.*24 小时内到期 \$1162\.79/);
+
+  // Small values stay dollars (no double conversion); nested summary
+  // layer with quota-unit balance converts via the tolerant path.
+  const small = parsePublicQuotaSummary({ success: true, data: { balance: 42.5, expiring_quota_24h: 10 } });
+  assert.equal(small.balanceUsd, 42.5);
+  assert.equal(small.expiring24hUsd, 10);
+  const nested = parsePublicQuotaSummary({ success: true,
+    data: { summary: { balance: 581392780, nearest_expiry_at: expSec } } });
+  assert.equal(nested.balanceUsd.toFixed(2), "1162.79");
+});
+
 test("auth.options declares three default-on switches; magpieOption overrides", async () => {
   const plugin = create12zxPlugin({ fetchImpl: async () => { throw new Error("no net"); } });
   assert.deepEqual(plugin.auth.options.map((o) => [o.key, o.default]),
@@ -721,4 +744,55 @@ test("switch values: only explicit off counts as off", async () => {
   late = "true";
   const usage = await plugin.auth.usage(async () => ({ key: "sk-x", metadata: {} }));
   assert.doesNotMatch(usage.error ?? "", /自动更新余额已关闭/);
+});
+
+import { requestJSON } from "../src/util.mjs";
+
+const connFail = (code) => Object.assign(new TypeError("fetch failed"),
+  { cause: Object.assign(new Error(`connect ${code}`), { code }) });
+
+test("requestJSON retries connection failures and succeeds", async () => {
+  let calls = 0; const delays = [];
+  const fetchImpl = async () => {
+    calls++;
+    if (calls < 3) throw connFail("ECONNRESET");
+    return json({ success: true, data: [] });
+  };
+  const r = await requestJSON(fetchImpl, "https://api.12zx.net/api/token?p=0",
+    { sleepImpl: async (ms) => delays.push(ms) });
+  assert.equal(r.ok, true);
+  assert.equal(calls, 3);
+  assert.equal(r.attempts, 3);
+  assert.deepEqual(delays, [1000, 3000]);
+});
+
+test("requestJSON exhausted retries report cause code and attempts", async () => {
+  let calls = 0;
+  const fetchImpl = async () => { calls++; throw connFail("ETIMEDOUT"); };
+  const r = await requestJSON(fetchImpl, "https://api.12zx.net/api/user/self",
+    { sleepImpl: async () => {} });
+  assert.equal(r.status, 0);
+  assert.equal(calls, 3);
+  assert.equal(r.error.code, "ETIMEDOUT");
+  assert.equal(r.error.attempts, 3);
+  // POST is not replayed by default (may already be processed).
+  calls = 0;
+  const post = await requestJSON(fetchImpl, "https://api.12zx.net/api/token",
+    { method: "POST", body: {}, sleepImpl: async () => {} });
+  assert.equal(calls, 1);
+  assert.equal(post.error.attempts, 1);
+  // HTTP errors are returned, not retried.
+  calls = 0;
+  const http = await requestJSON(async () => { calls++; return json({}, 503); },
+    "https://api.12zx.net/api/user/self", { sleepImpl: async () => {} });
+  assert.equal(calls, 1);
+  assert.equal(http.status, 503);
+});
+
+test("fetchApiTokenResult unreachable carries connection detail", async () => {
+  const fetchImpl = async () => { throw connFail("ECONNRESET"); };
+  const r = await fetchApiTokenResult("webtoken123456", fetchImpl);
+  assert.equal(r.errorKind, "unreachable");
+  assert.match(r.detail, /ECONNRESET/);
+  assert.match(r.detail, /已尝试 3 次/);
 });
