@@ -32,7 +32,7 @@ magpie plugin add "$PWD"
 
 三个开关在 **12ZX 供应商设置页的 Plugin options 区**（打开供应商 12ZX 公益站，往下翻），默认都开，改完保存生效；也可 `magpie plugin options magpie-12zx '<json>'`（key 为 `auto_update_balance`/`auto_update_api_key`/`auto_renew_balance`）：
 
-- **自动更新余额**：Magpie 每次读取额度时实时调 api 站余额汇总 `/api/user/self/public-quota/summary` 刷新公益余额显示（字段宽容解析，解析不到回退 `/api/user/self`；quota 字段按 `quota / 500000` 换算美元，new-api 惯例，12ZX 上未实测换算）；有主站 Cookie 时同时显示算力。关闭后额度读取不发请求并明确提示已关闭。额度显示与签到结果会写明「公益余额 $X，X 小时后到期（具体时间），24 小时内到期 $Z」（到期取汇总 `nearest_expiry_at`）和「API key 剩余 X 小时后到期（具体时间）」（key 到期取令牌列表 `expired_time`，解析不到写未知）。
+- **自动更新余额**：Magpie 每次读取额度时实时调 api 站余额汇总 `/api/user/self/public-quota/summary` 刷新公益余额显示（字段宽容解析，解析不到回退 `/api/user/self`；quota 字段按 `quota / 500000` 换算美元，new-api 惯例，12ZX 上未实测换算）；有主站 Cookie 时同时显示算力。关闭后额度读取不发请求并明确提示已关闭。额度主窗口直接显示「$X · X 小时后到期（具体时间）」（到期并入 `balanceText`，拿不到写「到期时间未知」；到期取汇总 `nearest_expiry_at`），签到结果写明「公益余额 $X，X 小时后到期（具体时间），24 小时内到期 $Z」和「API key 剩余 X 小时后到期（具体时间）」（key 到期取令牌列表 `expired_time`，解析不到写未知）。
 - **自动更新APIkey**：签到、额度读取、模型列表遇到 key 过期/401 时，用网页登录令牌自动续期已有令牌或新建令牌，并通过 Magpie 保存替换当前 key。关闭后不自动刷新 key。
 - **自动续期余额**：签到流程末尾自动续期公益余额 24 小时，签到结果明确报告成功、失败或需人机验证，并显示接口返回的最近一批额度到期时间。关闭后签到不续期并在结果里说明。
 

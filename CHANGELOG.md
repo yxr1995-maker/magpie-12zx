@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9] - 2026-12-22
+
+### Fixed
+
+- 余额到期仍没显示：Magpie 主窗口只渲染额度 `balanceText`、不渲染 `display` 里的到期文案（API key 在 aside 窗口所以能显示）。现把到期并入 `balanceText`，如「$1163.50 · 21.6 小时后到期（2026/12/23 17:42:00）」；拿不到到期明说「到期时间未知」同样并入。`display` 完整文案保留。补嵌套 summary 层级与宽容到期扫描（批次列表混合键名、倒计时字段）测试。
+
 ## [0.1.8] - 2026-12-22
 
 ### Fixed

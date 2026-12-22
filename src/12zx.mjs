@@ -325,6 +325,10 @@ export const balanceExpiryText = (usd, ms, nowMs, expiring24hUsd) =>
   `公益余额 $${Number(usd).toFixed(2)}，${expiryPhrase(ms, nowMs)}`
   + (typeof expiring24hUsd === "number" && Number.isFinite(expiring24hUsd)
     ? `，24 小时内到期 $${expiring24hUsd.toFixed(2)}` : "");
+// Magpie's main usage window renders balanceText but not display, so
+// the expiry must live in balanceText itself (unknown stays explicit).
+export const balanceText = (usd, ms, nowMs) =>
+  `$${Number(usd).toFixed(2)} · ${expiryPhrase(ms, nowMs)}`;
 export const apiKeyExpiryText = (ms, nowMs) =>
   ms === -1 ? "API key 永不过期"
   : !ms || !Number.isFinite(ms) ? "API key 到期时间未知"
@@ -968,8 +972,8 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
             user = panel.quota.username;
             windows.push({
               name: "公益余额", balance: usd, unit: "USD", aside: false,
-              balanceText: `$${usd.toFixed(2)}`,
-              display: balanceExpiryText(usd, panel.quota.expiresAtMs ?? null, undefined, panel.quota.expiring24hUsd)
+              balanceText: balanceText(usd, panel.quota.expiresAtMs ?? null, now()),
+              display: balanceExpiryText(usd, panel.quota.expiresAtMs ?? null, now(), panel.quota.expiring24hUsd)
                 + (panel.quota.usedUsd !== null ? `；已用 $${panel.quota.usedUsd.toFixed(2)}` : ""),
             });
           } else errors.push(panel.error);

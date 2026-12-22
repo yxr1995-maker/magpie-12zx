@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, fetchApiTokenResult, renewBalance, create12zxPlugin, parsePublicQuotaSummary, fetchPanelQuota, balanceExpiryText, apiKeyExpiryText, createExpiryScheduler, shouldRenewBeforeExpiry } from "../src/12zx.mjs";
+import { zxCheckin, classifyTasks, authCookie, detectCredential, fetchApiToken, fetchApiTokenResult, renewBalance, create12zxPlugin, parsePublicQuotaSummary, fetchPanelQuota, balanceExpiryText, balanceText, apiKeyExpiryText, createExpiryScheduler, shouldRenewBeforeExpiry } from "../src/12zx.mjs";
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { "content-type": "application/json" },
@@ -420,7 +420,7 @@ test("usage: panel quota converts to USD and shows points", async () => {
   const plugin = create12zxPlugin({ fetchImpl });
   const auth = { key: "sk-current", metadata: { panelToken: "webtoken123456", cookie: COOKIE } };
   const usage = await plugin.auth.usage(async () => auth);
-  assert.equal(usage.balance, "$1120.70");
+  assert.match(usage.balance, /^\$1120\.70 · .*小时后到期（.*）$/);
   assert.equal(usage.windows[0].name, "公益余额");
   assert.ok(Math.abs(usage.windows[0].balance - 1120.703294) < 1e-9);
   assert.match(usage.windows[0].display, /公益余额 \$1120\.70，.*小时后到期（.*）/);
@@ -636,4 +636,59 @@ test("auth.options declares three default-on switches; magpieOption overrides", 
     fetchImpl: async () => { throw new Error("no net"); } });
   const usage = await off.auth.usage(async () => ({ key: "sk-x", metadata: {} }));
   assert.match(usage.error, /自动更新余额已关闭/);
+});
+
+test("balanceText carries expiry for host main window; unknown explicit", () => {
+  const now = Date.parse("2026-12-22T20:06:00+08:00");
+  assert.equal(balanceText(1163.5, now + 21.6*3600_000, now),
+    "$1163.50 · 21.6 小时后到期（2026/12/23 17:42:00）");
+  assert.equal(balanceText(1163.5, null, now), "$1163.50 · 到期时间未知");
+});
+
+test("parsePublicQuotaSummary: nested summary layer and tolerant expiry scan", () => {
+  const now = Date.now();
+  const expSec = Math.floor(now / 1000) + 20 * 3600;
+  const nested = parsePublicQuotaSummary({ success: true,
+    data: { summary: { balance: 88.25, nearest_expiry_at: expSec, expiring_quota_24h: 10 } } });
+  assert.equal(nested.balanceUsd, 88.25);
+  assert.equal(nested.expiresAtMs, expSec * 1000);
+
+  // No verified fields: batch list with mixed expiry key names,
+  // nearest future wins; past batch ignored.
+  const scanned = parsePublicQuotaSummary({ success: true, data: {
+    public_balance: 50,
+    batches: [
+      { amount: 10, expire_at: Math.floor(now / 1000) - 3600 },
+      { amount: 20, expires_at: expSec + 7200 },
+      { amount: 20, expiry_time: new Date(expSec * 1000).toISOString() },
+    ],
+  } });
+  assert.equal(scanned.balanceUsd, 50);
+  assert.equal(scanned.expiresAtMs, expSec * 1000);
+
+  const countdown = parsePublicQuotaSummary({ success: true,
+    data: { balance: 5, expires_in: 3600 } });
+  assert.ok(Math.abs(countdown.expiresAtMs - (now + 3600_000)) < 5000);
+});
+
+test("usage balanceText includes balance expiry, display retained", async () => {
+  const now = Date.parse("2026-12-22T20:06:00+08:00");
+  const expSec = Math.floor(now / 1000) + Math.round(21.6 * 3600);
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/token?p=0"))
+      return json({ success: true, data: [{ id: 1, key: "current", status: 1, expired_time: expSec }] });
+    if (u.endsWith("/public-quota/summary"))
+      return json({ success: true, data: { balance: 1163.5, nearest_expiry_at: expSec, expiring_quota_24h: 1163.5 } });
+    return json({}, 404);
+  };
+  const plugin = create12zxPlugin({ fetchImpl, now: () => now,
+    scheduler: { setIntervalImpl: () => ({ unref() {} }), clearIntervalImpl: () => {} } });
+  const usage = await plugin.auth.usage(async () =>
+    ({ type: "api", key: "sk-current", metadata: { panelToken: "webtoken123456" } }));
+  const win = usage.windows.find((w) => w.name === "公益余额");
+  assert.equal(win.balanceText, "$1163.50 · 21.6 小时后到期（2026/12/23 17:42:00）");
+  assert.equal(usage.balance, win.balanceText);
+  assert.match(win.display, /公益余额 \$1163\.50，21\.6 小时后到期.*24 小时内到期 \$1163\.50/);
+  plugin.dispose();
 });
