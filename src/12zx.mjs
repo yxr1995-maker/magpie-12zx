@@ -352,9 +352,13 @@ export const balanceExpiryText = (usd, ms, nowMs, expiring24hUsd) =>
   + (typeof expiring24hUsd === "number" && Number.isFinite(expiring24hUsd)
     ? `，24 小时内到期 $${expiring24hUsd.toFixed(2)}` : "");
 // Magpie's main usage window renders balanceText but not display, so
-// the expiry must live in balanceText itself (unknown stays explicit).
-export const balanceText = (usd, ms, nowMs) =>
-  `$${Number(usd).toFixed(2)} · ${expiryPhrase(ms, nowMs)}`;
+// expiry and used amount must live in balanceText itself (unknown
+// expiry stays explicit; unknown used amount is omitted, not invented).
+export const balanceText = (usd, ms, nowMs, usedUsd) =>
+  `$${Number(usd).toFixed(2)}`
+  + (typeof usedUsd === "number" && Number.isFinite(usedUsd)
+    ? ` · 已用 $${usedUsd.toFixed(2)}` : "")
+  + ` · ${expiryPhrase(ms, nowMs)}`;
 export const apiKeyExpiryText = (ms, nowMs) =>
   ms === -1 ? "API key 永不过期"
   : !ms || !Number.isFinite(ms) ? "API key 到期时间未知"
@@ -498,7 +502,24 @@ export async function fetchPanelQuota(panelToken, fetchImpl = globalThis.fetch) 
   const summary = await requestJSON(fetchImpl, new URL(ZX.summaryPath, ZX.apiOrigin), { headers });
   if (summary.ok && summary.payload?.success !== false) {
     const quota = parsePublicQuotaSummary(summary.payload);
-    if (quota) return { quota };
+    if (quota) {
+      // Summary carries balance/expiry but no used amount (verified
+      // branch leaves usedUsd null); /api/user/self has used_quota.
+      // Best-effort supplement: /self failing must not hide balance.
+      const self = await requestJSON(fetchImpl, new URL("/api/user/self", ZX.apiOrigin), { headers })
+        .catch(() => null);
+      if (self?.ok && self.payload?.success !== false) {
+        const parsed = parsePanelQuota(self.payload);
+        const data = object(self.payload?.data) ? self.payload.data : self.payload;
+        const usedQuota = parsed?.usedQuota ?? num(data?.used_quota ?? data?.usedQuota);
+        if (quota.usedUsd === null && usedQuota !== null) {
+          quota.usedQuota = usedQuota;
+          quota.usedUsd = usedQuota / QUOTA_PER_USD;
+        }
+        if (!quota.username && parsed?.username) quota.username = parsed.username;
+      }
+      return { quota };
+    }
   }
   const r = await requestJSON(fetchImpl, new URL("/api/user/self", ZX.apiOrigin), { headers });
   if (!r.ok || r.payload?.success === false)
@@ -1015,7 +1036,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
             user = panel.quota.username;
             windows.push({
               name: "公益余额", balance: usd, unit: "USD", aside: false,
-              balanceText: balanceText(usd, panel.quota.expiresAtMs ?? null, now()),
+              balanceText: balanceText(usd, panel.quota.expiresAtMs ?? null, now(), panel.quota.usedUsd),
               display: balanceExpiryText(usd, panel.quota.expiresAtMs ?? null, now(), panel.quota.expiring24hUsd)
                 + (panel.quota.usedUsd !== null ? `；已用 $${panel.quota.usedUsd.toFixed(2)}` : ""),
             });

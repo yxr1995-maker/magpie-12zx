@@ -513,16 +513,30 @@ test("parsePublicQuotaSummary: tolerant balance/quota/expiry fields", () => {
   assert.equal(parsePublicQuotaSummary(null), null);
 });
 
-test("fetchPanelQuota prefers summary, falls back to /api/user/self", async () => {
+test("fetchPanelQuota prefers summary, supplements used from /self, falls back", async () => {
   const calls = [];
   const summaryFirst = await fetchPanelQuota("webtoken123456", async (url) => {
     calls.push(String(url).replace("https://api.12zx.net", ""));
     if (String(url).endsWith("/api/user/self/public-quota/summary"))
       return json({ success: true, data: { balance: 42.5, nearest_expire_at: 1766534400 } });
-    throw new Error("must not call /self when summary works");
+    if (String(url).endsWith("/api/user/self"))
+      return json({ success: true, data: { quota: 21250000, used_quota: 74650000, username: "eran" } });
+    throw new Error("unexpected path");
   });
   assert.equal(summaryFirst.quota.balanceUsd, 42.5);
-  assert.deepEqual(calls, ["/api/user/self/public-quota/summary"]);
+  assert.equal(summaryFirst.quota.usedUsd, 149.3);
+  assert.equal(summaryFirst.quota.usedQuota, 74650000);
+  assert.equal(summaryFirst.quota.username, "eran");
+  assert.deepEqual(calls, ["/api/user/self/public-quota/summary", "/api/user/self"]);
+
+  // /self supplement failing must not hide the summary balance.
+  const selfDown = await fetchPanelQuota("webtoken123456", async (url) => {
+    if (String(url).endsWith("/public-quota/summary"))
+      return json({ success: true, data: { balance: 42.5, nearest_expire_at: 1766534400 } });
+    return json({}, 500);
+  });
+  assert.equal(selfDown.quota.balanceUsd, 42.5);
+  assert.equal(selfDown.quota.usedUsd, null);
 
   const fallback = await fetchPanelQuota("webtoken123456", async (url) => {
     const u = String(url);
@@ -666,6 +680,9 @@ test("balanceText carries expiry for host main window; unknown explicit", () => 
   assert.equal(balanceText(1163.5, now + 21.6*3600_000, now),
     "$1163.50 · 21.6 小时后到期（2026/12/23 17:42:00）");
   assert.equal(balanceText(1163.5, null, now), "$1163.50 · 到期时间未知");
+  assert.equal(balanceText(1163.5, now + 21.6*3600_000, now, 149.3),
+    "$1163.50 · 已用 $149.30 · 21.6 小时后到期（2026/12/23 17:42:00）");
+  assert.equal(balanceText(1163.5, null, now, null), "$1163.50 · 到期时间未知");
 });
 
 test("parsePublicQuotaSummary: nested summary layer and tolerant expiry scan", () => {
@@ -703,6 +720,8 @@ test("usage balanceText includes balance expiry, display retained", async () => 
       return json({ success: true, data: [{ id: 1, key: "current", status: 1, expired_time: expSec }] });
     if (u.endsWith("/public-quota/summary"))
       return json({ success: true, data: { balance: 1163.5, nearest_expiry_at: expSec, expiring_quota_24h: 1163.5 } });
+    if (u.endsWith("/api/user/self"))
+      return json({ success: true, data: { quota: 581750000, used_quota: 74650000, username: "eran" } });
     return json({}, 404);
   };
   const plugin = create12zxPlugin({ fetchImpl, now: () => now,
@@ -710,7 +729,7 @@ test("usage balanceText includes balance expiry, display retained", async () => 
   const usage = await plugin.auth.usage(async () =>
     ({ type: "api", key: "sk-current", metadata: { panelToken: "webtoken123456" } }));
   const win = usage.windows.find((w) => w.name === "公益余额");
-  assert.equal(win.balanceText, "$1163.50 · 21.6 小时后到期（2026/12/23 17:42:00）");
+  assert.equal(win.balanceText, "$1163.50 · 已用 $149.30 · 21.6 小时后到期（2026/12/23 17:42:00）");
   assert.equal(usage.balance, win.balanceText);
   assert.match(win.display, /公益余额 \$1163\.50，21\.6 小时后到期.*24 小时内到期 \$1163\.50/);
   plugin.dispose();
