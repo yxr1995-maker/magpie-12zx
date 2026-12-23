@@ -1028,22 +1028,21 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
           return { error: "自动更新余额已关闭，未刷新额度（可在插件选项开启「自动更新余额」）", windows: [] };
         const windows = [];
         const errors = [];
-        let plan = "12ZX", user = "";
+        let plan = "12ZX", user = "", balanceLine = undefined;
         if (panelToken) {
           const panel = await fetchPanelQuota(panelToken, fetchImpl);
           if (panel.quota) {
             const usd = panel.quota.balanceUsd;
             user = panel.quota.username;
-            windows.push({
-              name: "公益余额", balance: usd, unit: "USD", aside: false,
-              balanceText: balanceText(usd, panel.quota.expiresAtMs ?? null, now(), panel.quota.usedUsd),
-              // Host renders balanceText on the left and display on the
-              // right; repeating balance/expiry/used there duplicates
-              // the left side (2026-12-23 screenshot). Right side only
-              // carries the distinct 24h-expiring amount, if known.
-              ...(typeof panel.quota.expiring24hUsd === "number" && Number.isFinite(panel.quota.expiring24hUsd)
-                ? { display: `24 小时内到期 $${panel.quota.expiring24hUsd.toFixed(2)}` } : {}),
-            });
+            // Host renders top-level `balance` as 「余额 …」 AND each
+            // window as 「name …」, so a 公益余额 window repeats the
+            // whole line (2026-12-24 screenshot, still duplicated
+            // after v0.1.13 changed only display). Keep balance only
+            // at top level; windows carry distinct aside info.
+            balanceLine = balanceText(usd, panel.quota.expiresAtMs ?? null, now(), panel.quota.usedUsd);
+            if (typeof panel.quota.expiring24hUsd === "number" && Number.isFinite(panel.quota.expiring24hUsd))
+              windows.push({ name: "24 小时内到期", balance: panel.quota.expiring24hUsd, unit: "USD", aside: true,
+                display: `$${panel.quota.expiring24hUsd.toFixed(2)}` });
           } else errors.push(panel.error);
         }
         if (cookie) {
@@ -1058,18 +1057,18 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
             if (level !== null) plan = `Lv.${level}`;
             user ||= String(profile.username ?? profile.name ?? profile.email ?? "").trim();
             if (points !== null) windows.push({ name: "算力", balance: points, aside: true });
-            else if (!windows.length) errors.push("主站用户信息里没有算力字段，无法显示额度");
+            else if (!balanceLine && !windows.length) errors.push("主站用户信息里没有算力字段，无法显示额度");
           }
         }
-        if (windows.length) windows.push({ name: "API key", aside: true,
+        if (balanceLine || windows.length) windows.push({ name: "API key", aside: true,
           display: apiKeyExpiryText(refreshed.keyExpiresAtMs ?? null) });
         if (!panelToken && !cookie)
           errors.push("当前只有 sk- 令牌；补填 api 站网页登录令牌可看公益余额，补填主站 Cookie 可看算力并自动签到");
-        if (!windows.length)
+        if (!balanceLine && !windows.length)
           return { error: errors.filter(Boolean).join("；") || "额度读取失败，请稍后重试", windows: [],
             ...(errors.some((e) => /无效|已过期|登录已失效/.test(e)) ? { signIn: "expired" } : {}) };
         return { plan, ...(user ? { user } : {}),
-          balance: windows.find((w) => w.name === "公益余额")?.balanceText,
+          ...(balanceLine ? { balance: balanceLine } : {}),
           windows, ...(refreshed.changed ? { signIn: "renewed" } : {}) };
       },
       async checkin(getAuth) {

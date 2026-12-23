@@ -421,11 +421,8 @@ test("usage: panel quota converts to USD and shows points", async () => {
   const auth = { key: "sk-current", metadata: { panelToken: "webtoken123456", cookie: COOKIE } };
   const usage = await plugin.auth.usage(async () => auth);
   assert.match(usage.balance, /^\$1120\.70 · .*小时后到期（.*）$/);
-  assert.equal(usage.windows[0].name, "公益余额");
-  assert.ok(Math.abs(usage.windows[0].balance - 1120.703294) < 1e-9);
-  assert.equal(usage.windows[0].display, undefined);
-  assert.deepEqual(usage.windows[1], { name: "算力", balance: 46, aside: true });
-  assert.equal(usage.windows[2].display, "API key 永不过期");
+  assert.deepEqual(usage.windows[0], { name: "算力", balance: 46, aside: true });
+  assert.equal(usage.windows[1].display, "API key 永不过期");
 });
 
 test("usage: cookie-only fallback and explicit failures", async () => {
@@ -727,10 +724,9 @@ test("usage balanceText includes balance expiry, display retained", async () => 
     scheduler: { setIntervalImpl: () => ({ unref() {} }), clearIntervalImpl: () => {} } });
   const usage = await plugin.auth.usage(async () =>
     ({ type: "api", key: "sk-current", metadata: { panelToken: "webtoken123456" } }));
-  const win = usage.windows.find((w) => w.name === "公益余额");
-  assert.equal(win.balanceText, "$1163.50 · 已用 $149.30 · 21.6 小时后到期（2026/12/23 17:42:00）");
-  assert.equal(usage.balance, win.balanceText);
-  assert.equal(win.display, "24 小时内到期 $1163.50");
+  assert.equal(usage.balance, "$1163.50 · 已用 $149.30 · 21.6 小时后到期（2026/12/23 17:42:00）");
+  assert.equal(usage.windows.find((w) => w.name === "公益余额"), undefined);
+  assert.equal(usage.windows.find((w) => w.name === "24 小时内到期")?.display, "$1163.50");
   plugin.dispose();
 });
 
