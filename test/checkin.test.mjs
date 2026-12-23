@@ -423,8 +423,7 @@ test("usage: panel quota converts to USD and shows points", async () => {
   assert.match(usage.balance, /^\$1120\.70 · .*小时后到期（.*）$/);
   assert.equal(usage.windows[0].name, "公益余额");
   assert.ok(Math.abs(usage.windows[0].balance - 1120.703294) < 1e-9);
-  assert.match(usage.windows[0].display, /公益余额 \$1120\.70，.*小时后到期（.*）/);
-  assert.match(usage.windows[0].display, /已用 \$1\.00/);
+  assert.equal(usage.windows[0].display, undefined);
   assert.deepEqual(usage.windows[1], { name: "算力", balance: 46, aside: true });
   assert.equal(usage.windows[2].display, "API key 永不过期");
 });
@@ -605,7 +604,7 @@ test("expiry scheduler: idempotent start, dispose clears, threshold logic", asyn
 });
 
 test("expiry watcher: key <1h auto-creates, balance <1h renew attempt logs Turnstile", async () => {
-  const now = Date.parse("2026-12-22T19:00:00+08:00");
+  const now = Date.now();
   const exp = Math.floor(now/1000) + 30*60;
   let created = false; const logs = [];
   const fetchImpl = async (url, init = {}) => {
@@ -731,7 +730,7 @@ test("usage balanceText includes balance expiry, display retained", async () => 
   const win = usage.windows.find((w) => w.name === "公益余额");
   assert.equal(win.balanceText, "$1163.50 · 已用 $149.30 · 21.6 小时后到期（2026/12/23 17:42:00）");
   assert.equal(usage.balance, win.balanceText);
-  assert.match(win.display, /公益余额 \$1163\.50，21\.6 小时后到期.*24 小时内到期 \$1163\.50/);
+  assert.equal(win.display, "24 小时内到期 $1163.50");
   plugin.dispose();
 });
 

@@ -1037,8 +1037,12 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
             windows.push({
               name: "公益余额", balance: usd, unit: "USD", aside: false,
               balanceText: balanceText(usd, panel.quota.expiresAtMs ?? null, now(), panel.quota.usedUsd),
-              display: balanceExpiryText(usd, panel.quota.expiresAtMs ?? null, now(), panel.quota.expiring24hUsd)
-                + (panel.quota.usedUsd !== null ? `；已用 $${panel.quota.usedUsd.toFixed(2)}` : ""),
+              // Host renders balanceText on the left and display on the
+              // right; repeating balance/expiry/used there duplicates
+              // the left side (2026-12-23 screenshot). Right side only
+              // carries the distinct 24h-expiring amount, if known.
+              ...(typeof panel.quota.expiring24hUsd === "number" && Number.isFinite(panel.quota.expiring24hUsd)
+                ? { display: `24 小时内到期 $${panel.quota.expiring24hUsd.toFixed(2)}` } : {}),
             });
           } else errors.push(panel.error);
         }
