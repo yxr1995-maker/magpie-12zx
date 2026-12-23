@@ -39,8 +39,8 @@
     },
     "options": {
       "自动更新余额": true,
-      "自动更新APIkey": true,
-      "自动续期余额": true
+      "自动更新APIkey": false,
+      "自动续期余额": false
     }
   },
   "main": "./index.mjs",
@@ -53,5 +53,5 @@
     "test": "node --test"
   },
   "type": "module",
-  "version": "0.1.14"
+  "version": "0.1.15"
 }

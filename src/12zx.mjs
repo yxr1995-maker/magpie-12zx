@@ -46,8 +46,8 @@ const QUOTA_UNITS_THRESHOLD = 100_000;
 const maybeQuotaUnitsToUsd = (n) => n > QUOTA_UNITS_THRESHOLD ? n / QUOTA_PER_USD : n;
 export const DEFAULT_OPTIONS = {
   "自动更新余额": true,
-  "自动更新APIkey": true,
-  "自动续期余额": true,
+  "自动更新APIkey": false,
+  "自动续期余额": false,
 };
 // Only an explicit off counts as off. Hosts have returned switch values
 // as strings, numbers, wrapped objects, or undefined before the saved
@@ -65,17 +65,17 @@ export function normalizeSwitch(value) {
   return undefined;
 }
 export function pluginOptions(options = {}) {
-  const pick = (...names) => {
+  const pick = (fallback, ...names) => {
     for (const name of names) {
       const v = normalizeSwitch(options?.[name]);
       if (v !== undefined) return v;
     }
-    return true;
+    return fallback;
   };
   return {
-    autoUpdateBalance: pick("自动更新余额", "autoUpdateBalance"),
-    autoUpdateApiKey: pick("自动更新APIkey", "自动更新APIKey", "autoUpdateApiKey", "autoUpdateAPIKey"),
-    autoRenewBalance: pick("自动续期余额", "autoRenewBalance"),
+    autoUpdateBalance: pick(true, "自动更新余额", "autoUpdateBalance"),
+    autoUpdateApiKey: pick(false, "自动更新APIkey", "自动更新APIKey", "autoUpdateApiKey", "autoUpdateAPIKey"),
+    autoRenewBalance: pick(false, "自动续期余额", "autoRenewBalance"),
   };
 }
 
@@ -850,9 +850,9 @@ export function createExpiryScheduler({ check, intervalMs = EXPIRY_CHECK_INTERVA
 export const PLUGIN_SWITCHES = [
   { key: "auto_update_balance", label: "自动更新余额", default: true,
     description: "每次读取额度时实时刷新公益余额与到期时间；关闭后不发请求并提示已关闭。" },
-  { key: "auto_update_api_key", label: "自动更新APIkey", default: true,
+  { key: "auto_update_api_key", label: "自动更新APIkey", default: false,
     description: "签到、额度读取、模型列表遇 key 过期/401 或过期前 1 小时，用网页登录令牌自动续期或新建令牌并保存替换。" },
-  { key: "auto_renew_balance", label: "自动续期余额", default: true,
+  { key: "auto_renew_balance", label: "自动续期余额", default: false,
     description: "签到末尾及过期前 1 小时自动续期公益余额 24 小时；被 Turnstile 人机验证拒绝时提示手动点续期。" },
 ];
 export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, options, client, scheduler: schedulerOpts, now = Date.now, log = console, magpieOption } = {}) {

@@ -355,14 +355,14 @@ test("checkin renews balance at the end; renewal failure keeps outcome", async (
         offers: [{ id: "public-ai", linked: true, maxPoints: 0, rate: 10 }] });
     return json({}, 404);
   };
-  const renewed = await zxCheckin({ cookie: COOKIE, apiKey: "sk-test", panelToken: "pat_test123456",
+  const renewed = await zxCheckin({ cookie: COOKIE, apiKey: "sk-test", panelToken: "pat_test123456", options: { "自动续期余额": true },
     stateDir, fetchImpl: async (url, init) => String(url).includes("/renew") ? json({ success: true }) : base(url, init) });
   assert.equal(renewed.outcome, "done");
   assert.match(renewed.message, /公益余额已续期 24 小时/);
 
   const noToken = await zxCheckin({ cookie: COOKIE, apiKey: "sk-test", stateDir, fetchImpl: base });
   assert.equal(noToken.outcome, "done");
-  assert.match(noToken.message, /余额续期已跳过/);
+  assert.match(noToken.message, /自动续期余额已关闭/);
 });
 
 test("authorize: two fields - panel token + optional cookie merge", async () => {
@@ -417,7 +417,7 @@ test("usage: panel quota converts to USD and shows points", async () => {
     if (u.endsWith("/api/auth/user")) return json({ user: { id: "u1", username: "eran", points: 46, level: 2 } });
     return json({}, 404);
   };
-  const plugin = create12zxPlugin({ fetchImpl });
+  const plugin = create12zxPlugin({ fetchImpl, options: { "自动更新APIkey": true } });
   const auth = { key: "sk-current", metadata: { panelToken: "webtoken123456", cookie: COOKIE } };
   const usage = await plugin.auth.usage(async () => auth);
   assert.match(usage.balance, /^\$1120\.70 · .*小时后到期（.*）$/);
@@ -473,7 +473,7 @@ test("usage: expired key auto-refreshes and saves replacement", async () => {
     if (u.endsWith("/api/user/self")) return json({ success: true, data: { quota: 500000, used_quota: 0 } });
     return json({}, 404);
   };
-  const plugin = create12zxPlugin({ fetchImpl, client: { auth: { set: async (x) => saved.push(x) } } });
+  const plugin = create12zxPlugin({ fetchImpl, options: { "自动更新APIkey": true }, client: { auth: { set: async (x) => saved.push(x) } } });
   const auth = { type: "api", key: "sk-old", metadata: { panelToken: "webtoken123456", cookie: COOKIE } };
   const usage = await plugin.auth.usage(async () => auth);
   assert.equal(auth.key, "sk-fresh");
@@ -572,7 +572,7 @@ test("checkin message names balance and api key expiry", async () => {
     if (u.includes("/api/user/exchange")) return json({ account:{ userId:"u1", level:1 }, orders:[], offers:[{ id:"public-ai", linked:true, maxPoints:0, rate:10 }] });
     return json({}, 404);
   };
-  const r = await zxCheckin({ cookie: COOKIE, apiKey:"sk-current", panelToken:"webtoken123456", stateDir, fetchImpl });
+  const r = await zxCheckin({ cookie: COOKIE, apiKey:"sk-current", panelToken:"webtoken123456", stateDir, fetchImpl, options: { "自动更新APIkey": true } });
   assert.match(r.message, /公益余额 \$1170\.70，.*小时后到期（.*）/);
   assert.match(r.message, /API key 剩余 .*小时后到期（.*）/);
 });
@@ -615,7 +615,7 @@ test("expiry watcher: key <1h auto-creates, balance <1h renew attempt logs Turns
       return json({ success: true, data: { balance: 100, nearest_expire_at: exp } });
     return json({}, 404);
   };
-  const plugin = create12zxPlugin({ fetchImpl, now: () => now,
+  const plugin = create12zxPlugin({ fetchImpl, now: () => now, options: { "自动更新APIkey": true, "自动续期余额": true },
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
     scheduler: { setIntervalImpl: () => ({ unref() {} }), clearIntervalImpl: () => {} } });
   const auth = { type: "api", key: "sk-oldkey", metadata: { panelToken: "webtoken123456" } };
@@ -661,10 +661,10 @@ test("parsePublicQuotaSummary: raw quota-unit balance converts to USD", () => {
   assert.equal(nested.balanceUsd.toFixed(2), "1162.79");
 });
 
-test("auth.options declares three default-on switches; magpieOption overrides", async () => {
+test("auth.options declares switch defaults; magpieOption overrides", async () => {
   const plugin = create12zxPlugin({ fetchImpl: async () => { throw new Error("no net"); } });
   assert.deepEqual(plugin.auth.options.map((o) => [o.key, o.default]),
-    [["auto_update_balance", true], ["auto_update_api_key", true], ["auto_renew_balance", true]]);
+    [["auto_update_balance", true], ["auto_update_api_key", false], ["auto_renew_balance", false]]);
   const off = create12zxPlugin({ magpieOption: (id, key) => key === "auto_update_balance" ? false : undefined,
     fetchImpl: async () => { throw new Error("no net"); } });
   const usage = await off.auth.usage(async () => ({ key: "sk-x", metadata: {} }));
@@ -720,7 +720,7 @@ test("usage balanceText includes balance expiry, display retained", async () => 
       return json({ success: true, data: { quota: 581750000, used_quota: 74650000, username: "eran" } });
     return json({}, 404);
   };
-  const plugin = create12zxPlugin({ fetchImpl, now: () => now,
+  const plugin = create12zxPlugin({ fetchImpl, now: () => now, options: { "自动更新APIkey": true, "自动续期余额": true },
     scheduler: { setIntervalImpl: () => ({ unref() {} }), clearIntervalImpl: () => {} } });
   const usage = await plugin.auth.usage(async () =>
     ({ type: "api", key: "sk-current", metadata: { panelToken: "webtoken123456" } }));
@@ -737,7 +737,8 @@ test("switch values: only explicit off counts as off", async () => {
     assert.equal(normalizeSwitch(v), false, String(v));
   assert.equal(pluginOptions({}).autoUpdateBalance, true);
   assert.equal(pluginOptions({ "自动更新余额": "false" }).autoUpdateBalance, false);
-  assert.equal(pluginOptions({ "自动更新APIkey": undefined }).autoUpdateApiKey, true);
+  assert.equal(pluginOptions({ "自动更新APIkey": undefined }).autoUpdateApiKey, false);
+  assert.equal(pluginOptions({}).autoRenewBalance, false);
   // Host returns undefined/'true' while UI shows on: usage must not say closed.
   for (const v of [undefined, "true", true, { value: true }]) {
     const plugin = create12zxPlugin({ magpieOption: () => v,
