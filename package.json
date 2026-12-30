@@ -40,7 +40,14 @@
     "options": {
       "自动更新余额": true,
       "自动更新APIkey": false,
-      "自动续期余额": false
+      "自动续期余额": false,
+      "自动重试429": false,
+      "retry429": {
+        "maxRetries": 9999,
+        "initialDelayMs": 10000,
+        "maxDelayMs": 30000,
+        "heartbeatMs": 5000
+      }
     }
   },
   "main": "./index.mjs",

@@ -664,7 +664,7 @@ test("parsePublicQuotaSummary: raw quota-unit balance converts to USD", () => {
 test("auth.options declares switch defaults; magpieOption overrides", async () => {
   const plugin = create12zxPlugin({ fetchImpl: async () => { throw new Error("no net"); } });
   assert.deepEqual(plugin.auth.options.map((o) => [o.key, o.default]),
-    [["auto_update_balance", true], ["auto_update_api_key", false], ["auto_renew_balance", false]]);
+    [["auto_update_balance", true], ["auto_update_api_key", false], ["auto_renew_balance", false], ["auto_retry_429", false]]);
   const off = create12zxPlugin({ magpieOption: (id, key) => key === "auto_update_balance" ? false : undefined,
     fetchImpl: async () => { throw new Error("no net"); } });
   const usage = await off.auth.usage(async () => ({ key: "sk-x", metadata: {} }));

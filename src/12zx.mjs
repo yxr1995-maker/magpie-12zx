@@ -36,6 +36,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { object, num, dayOf, requestJSON, modelRows, fetchModels, connectionErrorText } from "./util.mjs";
+import { createInferenceFetch } from "./retry.mjs";
 
 export const QUOTA_PER_USD = 500000; // new-api convention; verified on 12ZX 2026-12-22 (summary balance 581392780 = $1162.79)
 // Summary balance/expiring values are raw quota units on 12ZX, not
@@ -48,6 +49,7 @@ export const DEFAULT_OPTIONS = {
   "自动更新余额": true,
   "自动更新APIkey": false,
   "自动续期余额": false,
+  "自动重试429": false,
 };
 // Only an explicit off counts as off. Hosts have returned switch values
 // as strings, numbers, wrapped objects, or undefined before the saved
@@ -76,6 +78,7 @@ export function pluginOptions(options = {}) {
     autoUpdateBalance: pick(true, "自动更新余额", "autoUpdateBalance"),
     autoUpdateApiKey: pick(false, "自动更新APIkey", "自动更新APIKey", "autoUpdateApiKey", "autoUpdateAPIKey"),
     autoRenewBalance: pick(false, "自动续期余额", "autoRenewBalance"),
+    autoRetry429: pick(false, "自动重试429", "autoRetry429"),
   };
 }
 
@@ -854,6 +857,8 @@ export const PLUGIN_SWITCHES = [
     description: "签到、额度读取、模型列表遇 key 过期/401 或过期前 1 小时，用网页登录令牌自动续期或新建令牌并保存替换。" },
   { key: "auto_renew_balance", label: "自动续期余额", default: false,
     description: "签到末尾及过期前 1 小时自动续期公益余额 24 小时；被 Turnstile 人机验证拒绝时提示手动点续期。" },
+  { key: "auto_retry_429", label: "自动重试429", default: false,
+    description: "推理请求遇到 HTTP 429 时等待重试，默认最多 9999 次；次数和间隔可在插件 Options 的 retry429 中设置。" },
 ];
 export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, options, client, scheduler: schedulerOpts, now = Date.now, log = console, magpieOption } = {}) {
   // Magpie provider switches (auth.options) are read live via
@@ -869,15 +874,22 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
     const balance = switchValue("auto_update_balance");
     const apiKey = switchValue("auto_update_api_key");
     const renew = switchValue("auto_renew_balance");
+    const retry = switchValue("auto_retry_429");
     Object.assign(opts, pluginOptions({
       ...(options ?? {}),
       ...(balance !== undefined ? { "自动更新余额": balance } : {}),
       ...(apiKey !== undefined ? { "自动更新APIkey": apiKey } : {}),
       ...(renew !== undefined ? { "自动续期余额": renew } : {}),
+      ...(retry !== undefined ? { "自动重试429": retry } : {}),
     }));
     return opts;
   };
   refreshOpts();
+  const inferenceFetch = createInferenceFetch(fetchImpl, {
+    ...options?.retry429,
+    baseURL: ZX.apiBase,
+    enabled: () => refreshOpts().autoRetry429,
+  });
   const saveApiKey = async (auth, apiKey) => {
     if (!auth || !apiKey || auth.key === apiKey) return false;
     const body = { ...auth, type: "api", key: apiKey, metadata: { ...(auth.metadata ?? {}) } };
@@ -1015,7 +1027,7 @@ export function create12zxPlugin({ fetchImpl = globalThis.fetch, stateDir, optio
         if (!auth?.key && !auth?.metadata?.panelToken) return {};
         const refreshed = await refreshApiKey(auth);
         const apiKey = refreshed.apiKey || auth.key;
-        return apiKey ? { baseURL: ZX.apiBase, apiKey } : {};
+        return apiKey ? { baseURL: ZX.apiBase, apiKey, fetch: inferenceFetch } : {};
       },
       async usage(getAuth) {
         refreshOpts();
